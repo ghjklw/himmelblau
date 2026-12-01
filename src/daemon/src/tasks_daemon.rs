@@ -36,6 +36,7 @@ use himmelblau_policies::policies::apply_intune_policy;
 use himmelblau_unix_common::config::{split_username, HimmelblauConfig};
 use himmelblau_unix_common::constants::{DEFAULT_CONFIG_PATH, DEFAULT_KERBEROS_CONF_DIR};
 use himmelblau_unix_common::unix_proto::{HomeDirectoryInfo, TaskRequest, TaskResponse};
+use himmelblau_unix_common::user_map::UserMap;
 use kanidm_utils_users::{get_effective_gid, get_effective_uid};
 use libc::uid_t;
 use libc::{lchown, umask};
@@ -54,8 +55,7 @@ use tokio::time;
 use tokio_util::codec::{Decoder, Encoder, Framed};
 use tracing::span;
 use walkdir::WalkDir;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{proxy, Connection};
+use zbus::{proxy, Connection, OwnedObjectPath};
 
 #[cfg(all(target_family = "unix", feature = "selinux"))]
 use himmelblau_unix_common::selinux_util;
@@ -475,7 +475,7 @@ async fn set_accountsservice_icon(account_id: &str, icon_path: &Path) -> zbus::R
         }
     };
     let user = AccountsServiceUserProxy::builder(&connection)
-        .path(user_path)?
+        .path(user_path)
         .build()
         .await?;
 
@@ -488,6 +488,84 @@ fn create_profile_photo_temp_file(icons_dir: &Path) -> io::Result<NamedTempFile>
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
+}
+
+fn resolve_profile_photo_account_id(cfg: &HimmelblauConfig, upn: &str) -> String {
+    let user_map = UserMap::new(&cfg.get_user_map_file());
+    user_map
+        .get_local_from_upn(&upn.to_lowercase())
+        .unwrap_or_else(|| cfg.map_upn_to_name(upn))
+}
+
+#[cfg(test)]
+fn profile_photo_task_response(outcome: Result<(), String>) -> TaskResponse {
+    match outcome {
+        Ok(()) => TaskResponse::Success(0),
+        Err(e) => TaskResponse::Error(e),
+    }
+}
+
+async fn load_profile_photo(
+    cfg: &HimmelblauConfig,
+    upn: &str,
+    access_token: &str,
+) -> Result<(), String> {
+    let icons_dir = Path::new("/var/lib/AccountsService/icons/");
+    if !icons_dir.exists() {
+        return Err(format!(
+            "Profile photo directory '{}' doesn't exist",
+            icons_dir.display()
+        ));
+    }
+
+    let domain = split_username(upn)
+        .map(|(_, domain)| domain)
+        .ok_or_else(|| format!("Couldn't parse domain from UPN '{upn}'"))?;
+
+    // Resolve mapped UPNs back to the local account that owns the avatar.
+    let account_id = resolve_profile_photo_account_id(cfg, upn);
+
+    // Reject invalid account identifiers before resolving them through
+    // AccountsService. Stripping characters could select a different user.
+    if account_id.is_empty()
+        || !account_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "Invalid account_id '{account_id}' for profile photo - disallowed characters"
+        ));
+    }
+
+    let profile_photo = create_profile_photo_temp_file(icons_dir)
+        .map_err(|e| format!("Failed creating profile photo: {e:?}"))?;
+    let file = profile_photo
+        .reopen()
+        .map_err(|e| format!("Failed opening profile photo: {e:?}"))?;
+    let authority_host = cfg.get_authority_host(domain);
+    let tenant_id = cfg.get_tenant_id(domain);
+    let graph_url = cfg.get_graph_url(domain);
+    let ip_versions = cfg.get_ip_versions();
+    let request_timeout = cfg.get_request_timeout();
+    let graph = Graph::new(
+        &cfg.get_odc_provider(domain),
+        domain,
+        Some(&authority_host),
+        tenant_id.as_deref(),
+        graph_url.as_deref(),
+        Duration::from_secs(request_timeout),
+        &ip_versions,
+    )
+    .await
+    .map_err(|e| format!("Failed creating Graph client: {e:?}"))?;
+    graph
+        .fetch_user_profile_photo(access_token, file)
+        .await
+        .map_err(|e| format!("Failed fetching profile photo: {e:?}"))?;
+    set_accountsservice_icon(&account_id, profile_photo.path())
+        .await
+        .map_err(|e| format!("Failed updating AccountsService profile photo: {e:?}"))?;
+    Ok(())
 }
 
 fn store_tgt(tgt: &KerberosCredentials, uid: uid_t, gid: uid_t) -> Result<(), String> {
@@ -537,10 +615,12 @@ fn store_tgt(tgt: &KerberosCredentials, uid: uid_t, gid: uid_t) -> Result<(), St
 fn write_kerberos_config_snippet(
     top_level_names: Option<String>,
     tenant_id: &str,
+    authority_host: &str,
 ) -> Result<(), String> {
     write_kerberos_config_snippet_to(
         top_level_names,
         tenant_id,
+        authority_host,
         Path::new(DEFAULT_KERBEROS_CONF_DIR),
     )
 }
@@ -548,6 +628,7 @@ fn write_kerberos_config_snippet(
 fn write_kerberos_config_snippet_to(
     top_level_names: Option<String>,
     tenant_id: &str,
+    authority_host: &str,
     krb_conf_dir: &Path,
 ) -> Result<(), String> {
     if tenant_id.is_empty() {
@@ -583,7 +664,7 @@ fn write_kerberos_config_snippet_to(
         .map_err(|e| format!("Failed to write to {krb_snippet:?}: {e}"))?;
 
     let realms = format!(
-        "[realms]\n\tKERBEROS.MICROSOFTONLINE.COM = {{\n\t\tkdc = https://login.microsoftonline.com/{tenant_id}/kerberos\n\t}}\n"
+        "[realms]\n\tKERBEROS.MICROSOFTONLINE.COM = {{\n\t\tkdc = https://{authority_host}/{tenant_id}/kerberos\n\t}}\n"
     );
     file.write_all(realms.as_bytes())
         .map_err(|e| format!("Failed to write to {krb_snippet:?}: {e}"))?;
@@ -604,6 +685,45 @@ fn write_kerberos_config_snippet_to(
     Ok(())
 }
 
+async fn serve_task_connection(
+    task_sock_path: String,
+    cfg: HimmelblauConfig,
+    mut shutdown: broadcast::Receiver<bool>,
+) {
+    loop {
+        info!("Attempting to connect to himmelblaud ...");
+
+        tokio::select! {
+            _ = shutdown.recv() => {
+                break;
+            }
+            connect_res = UnixStream::connect(&task_sock_path) => {
+                match connect_res {
+                    Ok(stream) => {
+                        info!("Found himmelblaud, waiting for tasks ...");
+                        // Yep! Now let the main handler do it's job.
+                        // If it returns (dc, etc, then we loop and try again).
+                        tokio::select! {
+                            _ = shutdown.recv() => {
+                                break;
+                            }
+                            _ = handle_tasks(stream, &cfg) => {
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!("\\---> {:?}", e);
+                        error!("Unable to find himmelblaud, sleeping ...");
+                        // Back off.
+                        time::sleep(Duration::from_millis(5000)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn handle_tasks(stream: UnixStream, cfg: &HimmelblauConfig) {
     let mut reqs = Framed::new(stream, TaskCodec::new());
 
@@ -612,6 +732,48 @@ async fn handle_tasks(stream: UnixStream, cfg: &HimmelblauConfig) {
         let span = span!(Level::INFO, "TaskRequest");
         let _ = span.enter();
         match next_req {
+            Some(Ok(TaskRequest::LearnNameMapping(supplied, authenticated_upn))) => {
+                let response =
+                    match cfg.learn_authenticated_short_name(&supplied, &authenticated_upn) {
+                        Ok(true) => TaskResponse::Success(0),
+                        Ok(false) => TaskResponse::Success(2),
+                        Err(error) => {
+                            warn!("Failed persisting authenticated name mapping: {}", error);
+                            TaskResponse::Error(error)
+                        }
+                    };
+                if let Err(error) = reqs.send(response).await {
+                    error!("Error -> {:?}", error);
+                    return;
+                }
+            }
+            Some(Ok(TaskRequest::ForgetLearnedName(upn))) => {
+                let response = match cfg.forget_learned_short_name(&upn) {
+                    Ok(true) => TaskResponse::Success(0),
+                    Ok(false) => TaskResponse::Success(2),
+                    Err(error) => {
+                        warn!("Failed removing learned name mapping: {}", error);
+                        TaskResponse::Error(error)
+                    }
+                };
+                if let Err(error) = reqs.send(response).await {
+                    error!("Error -> {:?}", error);
+                    return;
+                }
+            }
+            Some(Ok(TaskRequest::ForgetAllLearnedNames)) => {
+                let response = match cfg.forget_all_learned_short_names() {
+                    Ok(_) => TaskResponse::Success(0),
+                    Err(error) => {
+                        warn!("Failed clearing learned name mappings: {}", error);
+                        TaskResponse::Error(error)
+                    }
+                };
+                if let Err(error) = reqs.send(response).await {
+                    error!("Error -> {:?}", error);
+                    return;
+                }
+            }
             Some(Ok(TaskRequest::HomeDirectory(info))) => {
                 debug!("Received task -> HomeDirectory(...)");
                 let domain = split_username(&info.name).map(|(_, domain)| domain);
@@ -672,16 +834,16 @@ async fn handle_tasks(stream: UnixStream, cfg: &HimmelblauConfig) {
                     return;
                 }
             }
-            Some(Ok(TaskRequest::KerberosConfig(top_level_names, tenant_id))) => {
+            Some(Ok(TaskRequest::KerberosConfig(top_level_names, tenant_id, authority_host))) => {
                 debug!("Received task -> KerberosConfig(...)");
 
-                let response = match tenant_id {
-                    Some(t) => match write_kerberos_config_snippet(top_level_names, &t) {
+                let response = match (tenant_id, authority_host) {
+                    (Some(t), Some(host)) => match write_kerberos_config_snippet(top_level_names, &t, &host) {
                         Ok(_) => TaskResponse::Success(0),
                         Err(msg) => TaskResponse::Error(msg),
                     },
-                    None => TaskResponse::Error(
-                        "Failed to write Kerberos config snippet, no tenant_id".to_string(),
+                    _ => TaskResponse::Error(
+                        "Failed to write Kerberos config snippet, missing tenant_id or authority_host".to_string(),
                     ),
                 };
 
@@ -714,77 +876,17 @@ async fn handle_tasks(stream: UnixStream, cfg: &HimmelblauConfig) {
                     return;
                 }
             }
-            Some(Ok(TaskRequest::LoadProfilePhoto(mut account_id, access_token))) => {
+            Some(Ok(TaskRequest::LoadProfilePhoto(account_id, access_token))) => {
                 debug!("Received task -> LoadProfilePhoto(...)");
-                let icons_dir = Path::new("/var/lib/AccountsService/icons/");
-                if !icons_dir.exists() {
-                    info!(
-                        "Profile photo directory '{}' doesn't exist.",
-                        icons_dir.display()
-                    );
-                } else {
-                    let upn = account_id.clone();
-                    let domain = split_username(&upn).map(|(_, domain)| domain);
-                    account_id = cfg.map_upn_to_name(&account_id);
-
-                    // Reject invalid account identifiers before resolving them through
-                    // AccountsService. Stripping characters could select a different user.
-                    if account_id.is_empty()
-                        || !account_id.chars().all(|c| {
-                            c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-')
-                        })
-                    {
-                        error!(
-                            "Invalid account_id for profile photo - disallowed characters, rejecting"
-                        );
-                    // Set the profile picture
-                    } else if let Some(domain) = domain {
-                        let result = async {
-                            let profile_photo = create_profile_photo_temp_file(icons_dir)
-                                .map_err(|e| format!("Failed creating profile photo: {:?}", e))?;
-                            let file = profile_photo
-                                .reopen()
-                                .map_err(|e| format!("Failed opening profile photo: {:?}", e))?;
-                            let authority_host = cfg.get_authority_host(domain);
-                            let tenant_id = cfg.get_tenant_id(domain);
-                            let graph_url = cfg.get_graph_url(domain);
-                            let ip_versions = cfg.get_ip_versions();
-                            let request_timeout = cfg.get_request_timeout();
-                            let graph = Graph::new(
-                                &cfg.get_odc_provider(domain),
-                                domain,
-                                Some(&authority_host),
-                                tenant_id.as_deref(),
-                                graph_url.as_deref(),
-                                Duration::from_secs(request_timeout),
-                                &ip_versions,
-                            )
-                            .await
-                            .map_err(|e| format!("Failed creating Graph client: {:?}", e))?;
-                            graph
-                                .fetch_user_profile_photo(&access_token, file)
-                                .await
-                                .map_err(|e| format!("Failed fetching profile photo: {:?}", e))?;
-                            set_accountsservice_icon(&account_id, profile_photo.path())
-                                .await
-                                .map_err(|e| {
-                                    format!(
-                                        "Failed updating AccountsService profile photo: {:?}",
-                                        e
-                                    )
-                                })?;
-                            Ok::<(), String>(())
-                        }
-                        .await;
-                        if let Err(e) = result {
-                            error!("{}", e);
-                        }
-                    } else {
-                        error!("Couldn't parse domain from name");
+                // Reply before Graph runs. This socket also serves HomeDirectory,
+                // and that request gives up after one second.
+                let cfg = cfg.clone();
+                tokio::spawn(async move {
+                    match load_profile_photo(&cfg, &account_id, &access_token).await {
+                        Ok(()) => info!("Fetching user profile picture succeeded"),
+                        Err(e) => error!("{e}"),
                     }
-                }
-
-                // Always indicate success here
+                });
                 if let Err(e) = reqs.send(TaskResponse::Success(0)).await {
                     error!("Error -> {:?}", e);
                     return;
@@ -940,43 +1042,19 @@ async fn main() -> ExitCode {
             let task_sock_path = cfg.get_task_socket_path();
             debug!("Attempting to use {} ...", task_sock_path);
 
-            let (broadcast_tx, mut broadcast_rx) = broadcast::channel(4);
-            let mut d_broadcast_rx = broadcast_tx.subscribe();
-
-            let server = tokio::spawn(async move {
-                loop {
-                    info!("Attempting to connect to himmelblaud ...");
-
-                    tokio::select! {
-                        _ = broadcast_rx.recv() => {
-                            break;
-                        }
-                        connect_res = UnixStream::connect(&task_sock_path) => {
-                            match connect_res {
-                                Ok(stream) => {
-                                    info!("Found himmelblaud, waiting for tasks ...");
-                                    // Yep! Now let the main handler do it's job.
-                                    // If it returns (dc, etc, then we loop and try again).
-                                    tokio::select! {
-                                        _ = d_broadcast_rx.recv() => {
-                                            break;
-                                        }
-                                        _ = handle_tasks(stream, &cfg) => {
-                                            continue;
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    debug!("\\---> {:?}", e);
-                                    error!("Unable to find himmelblaud, sleeping ...");
-                                    // Back off.
-                                    time::sleep(Duration::from_millis(5000)).await;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            let (broadcast_tx, _broadcast_rx) = broadcast::channel(4);
+            // A second root connection drains learned-name maintenance while the
+            // primary connection may be busy inside ApplyPolicy.
+            let server = tokio::spawn(serve_task_connection(
+                task_sock_path.clone(),
+                cfg.clone(),
+                broadcast_tx.subscribe(),
+            ));
+            let learn_server = tokio::spawn(serve_task_connection(
+                task_sock_path,
+                cfg,
+                broadcast_tx.subscribe(),
+            ));
 
             info!("Server started ...");
 
@@ -1063,6 +1141,8 @@ async fn main() -> ExitCode {
             }
 
             let _ = server.await;
+            learn_server.abort();
+            let _ = learn_server.await;
             ExitCode::SUCCESS
         })
         .await
@@ -1167,6 +1247,42 @@ mod tests {
     }
 
     #[test]
+    fn profile_photo_account_resolution_reloads_user_map() {
+        let tempdir = tempfile::tempdir().expect("failed to create temp directory");
+        let user_map_path = tempdir.path().join("user-map");
+        let config_path = tempdir.path().join("himmelblau.conf");
+        fs::write(&user_map_path, "alice:user@example.com\n").expect("failed to write user map");
+        fs::write(
+            &config_path,
+            format!("[global]\nuser_map_file = {}\n", user_map_path.display()),
+        )
+        .expect("failed to write config");
+        let cfg = HimmelblauConfig::new(Some(
+            config_path.to_str().expect("config path is not UTF-8"),
+        ))
+        .expect("failed to parse config");
+
+        assert_eq!(
+            resolve_profile_photo_account_id(&cfg, "User@Example.com"),
+            "alice"
+        );
+
+        fs::write(&user_map_path, "bob:user@example.com\n").expect("failed to update user map");
+        assert_eq!(
+            resolve_profile_photo_account_id(&cfg, "user@example.com"),
+            "bob"
+        );
+    }
+
+    #[test]
+    fn profile_photo_failure_returns_task_error() {
+        match profile_photo_task_response(Err("profile photo failed".to_string())) {
+            TaskResponse::Error(message) => assert_eq!(message, "profile photo failed"),
+            response => panic!("expected task error, got {response:?}"),
+        }
+    }
+
+    #[test]
     fn write_kerberos_config_snippet_creates_missing_config_dir() {
         let tmpdir = tempfile::tempdir().expect("failed to create temp dir");
         let krb_conf_dir = tmpdir.path().join("krb5.conf.d");
@@ -1174,6 +1290,7 @@ mod tests {
         write_kerberos_config_snippet_to(
             Some(".example.com, example.com, invalid:realm".to_string()),
             TENANT_ID,
+            "login.microsoftonline.us",
             &krb_conf_dir,
         )
         .expect("expected kerberos config snippet to be written");
@@ -1184,7 +1301,7 @@ mod tests {
             fs::read_to_string(snippet_path).expect("expected kerberos config snippet to exist");
         assert!(contents.contains("[libdefaults]\n\tdns_canonicalize_hostname = false\n"));
         assert!(contents.contains(&format!(
-            "\t\tkdc = https://login.microsoftonline.com/{TENANT_ID}/kerberos"
+            "\t\tkdc = https://login.microsoftonline.us/{TENANT_ID}/kerberos"
         )));
         assert!(contents.contains("\t.example.com = KERBEROS.MICROSOFTONLINE.COM"));
         assert!(contents.contains("\texample.com = KERBEROS.MICROSOFTONLINE.COM"));
@@ -1196,8 +1313,13 @@ mod tests {
         let krb_conf_dir =
             tempfile::NamedTempFile::new().expect("failed to create temp config path");
 
-        let err = write_kerberos_config_snippet_to(None, TENANT_ID, krb_conf_dir.path())
-            .expect_err("expected non-directory config path to be rejected");
+        let err = write_kerberos_config_snippet_to(
+            None,
+            TENANT_ID,
+            "login.microsoftonline.com",
+            krb_conf_dir.path(),
+        )
+        .expect_err("expected non-directory config path to be rejected");
 
         assert!(err.contains("is not a directory"));
     }
@@ -1207,8 +1329,13 @@ mod tests {
         let tmpdir = tempfile::tempdir().expect("failed to create temp dir");
         let krb_conf_dir = tmpdir.path().join("krb5.conf.d");
 
-        let err = write_kerberos_config_snippet_to(None, "not-a-tenant-id", &krb_conf_dir)
-            .expect_err("expected invalid tenant ID to be rejected");
+        let err = write_kerberos_config_snippet_to(
+            None,
+            "not-a-tenant-id",
+            "login.microsoftonline.com",
+            &krb_conf_dir,
+        )
+        .expect_err("expected invalid tenant ID to be rejected");
 
         assert!(err.contains("Failed to validate tenant ID"));
         assert!(!krb_conf_dir.exists());

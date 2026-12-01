@@ -770,6 +770,77 @@ optional {
 	allow himmelblaud_tasks_t home_root_t:lnk_file { create getattr read unlink };
 }
 
+# Label new homes and aliases at creation time, before copying the skeleton.
+optional {
+	require {
+		type home_root_t;
+		type user_home_dir_t;
+	}
+	type_transition himmelblaud_tasks_t home_root_t:dir user_home_dir_t;
+	type_transition himmelblaud_tasks_t home_root_t:lnk_file user_home_dir_t;
+	allow himmelblaud_tasks_t user_home_dir_t:dir { create setattr };
+}
+
+optional {
+	require {
+		type user_home_dir_t;
+		type user_home_t;
+	}
+	type_transition himmelblaud_tasks_t user_home_dir_t:dir user_home_t;
+	type_transition himmelblaud_tasks_t user_home_dir_t:file user_home_t;
+	type_transition himmelblaud_tasks_t user_home_dir_t:lnk_file user_home_t;
+}
+
+# Special home-content types vary by distro. Keep each transition optional so
+# an unavailable type does not disable the other skeleton-label transitions.
+optional {
+	require {
+		type user_home_dir_t;
+		type cache_home_t;
+	}
+	type_transition himmelblaud_tasks_t user_home_dir_t:dir cache_home_t ".cache";
+}
+
+optional {
+	require {
+		type user_home_dir_t;
+		type config_home_t;
+	}
+	type_transition himmelblaud_tasks_t user_home_dir_t:dir config_home_t ".config";
+}
+
+optional {
+	require {
+		type user_home_dir_t;
+		type gconf_home_t;
+	}
+	type_transition himmelblaud_tasks_t user_home_dir_t:dir gconf_home_t ".local";
+}
+
+optional {
+	require {
+		type gconf_home_t;
+		type data_home_t;
+	}
+	type_transition himmelblaud_tasks_t gconf_home_t:dir data_home_t "share";
+}
+
+optional {
+	require {
+		type data_home_t;
+		type flatpak_home_t;
+	}
+	type_transition himmelblaud_tasks_t data_home_t:dir flatpak_home_t "flatpak";
+}
+
+optional {
+	require {
+		type user_home_dir_t;
+		type ssh_home_t;
+	}
+	type_transition himmelblaud_tasks_t user_home_dir_t:dir ssh_home_t ".ssh";
+}
+
 ############################
 # App-specific types
 
@@ -874,7 +945,7 @@ require {
 	class file { create getattr lock map open read setattr unlink write };
 	class lnk_file read;
 	class sock_file write;
-	class unix_stream_socket { connectto };
+	class unix_stream_socket { connectto create bind listen accept setopt getopt getattr read write ioctl shutdown };
 }
 
 allow init_t himmelblau_etc_t:dir { getattr open read search };
@@ -909,6 +980,12 @@ allow init_t himmelblaud_orchestrator_t:process { noatsecure rlimitinh siginh };
 allow init_t himmelblaud_t:file { getattr open read ioctl };
 allow init_t himmelblaud_tasks_t:file { getattr open read ioctl };
 allow init_t himmelblaud_orchestrator_t:file { getattr open read ioctl };
+# systemd labels activated sockets with the service's process context before
+# passing them to the daemon. Permit PID 1 to create and manage those listeners;
+# keep their himmelblaud_t label so existing PAM/NSS connectto rules still apply.
+# Even with Accept=no, systemd accepts and closes queued connections while a
+# socket stop is pending (flush_ports/flush_accept). Permit that teardown too.
+allow init_t himmelblaud_t:unix_stream_socket { create bind listen accept setopt getopt getattr read write ioctl shutdown };
 allow init_t himmelblaud_t:unix_stream_socket connectto;
 allow init_t himmelblaud_orchestrator_t:unix_stream_socket connectto;
 allow init_t himmelblaud_t:fd use;

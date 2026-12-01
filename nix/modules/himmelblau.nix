@@ -6,6 +6,21 @@
 }:
 let
   cfg = config.services.himmelblau;
+  mayUseLocalTpmDevice = (
+      cfg.settings.tpm_tcti_name == null
+      || cfg.settings.tpm_tcti_name == "device"
+      || lib.hasPrefix "device:" cfg.settings.tpm_tcti_name
+    );
+  targetsRawTpmDevice =
+    mayUseLocalTpmDevice
+    && (
+      cfg.settings.tpm_tcti_name == "device"
+      || cfg.settings.tpm_tcti_name == "device:"
+      || (
+        cfg.settings.tpm_tcti_name != null
+        && builtins.match "device:/dev/tpm[0-9]+" cfg.settings.tpm_tcti_name != null
+      )
+    );
 
   # Convert a value to INI format string
   toIniValue =
@@ -115,6 +130,7 @@ in
         default = [
           "passwd"
           "login"
+          "su"
           "systemd-user"
         ];
         description = "Which PAM services to add the himmelblau module to.";
@@ -126,10 +142,48 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    security.tpm2.enable = lib.mkDefault mayUseLocalTpmDevice;
+
+    assertions = [
+      {
+        assertion =
+          !config.security.tpm2.enable
+          || cfg.settings.hsm_pin_path == null
+          || cfg.settings.hsm_pin_path == "/var/lib/himmelblaud/hsm-pin"
+          || cfg.settings.hsm_pin_path == "/var/lib/private/himmelblaud/hsm-pin";
+        message =
+          "services.himmelblau: when TPM2 encryption is enabled, `settings.hsm_pin_path` must "
+          + "currently be set to `null` or \"/var/lib/himmelblaud/hsm-pin\"; custom paths "
+          + "break hard-coded path assumptions in (e.g.) `aad-tool`. Please move any existing "
+          + "credentials to the default path and reconfigure your himmelblaud settings.";
+      }
+      {
+        assertion = !(
+          cfg.settings.hsm_type == "tpm"
+          && mayUseLocalTpmDevice
+          && !config.security.tpm2.enable
+        );
+        message = "services.himmelblau: hsm_type = \"tpm\" with a device TCTI requires security.tpm2.enable = true.";
+      }
+      {
+        assertion = !targetsRawTpmDevice;
+        message = "services.himmelblau: raw TPM device TCTIs (\"device\", \"device:\", and \"device:/dev/tpmN\") are unsupported because the DynamicUser service cannot access /dev/tpmN through security.tpm2.tssGroup; use \"device:/dev/tpmrm0\".";
+      }
+      {
+        assertion = !(
+          config.security.tpm2.enable
+          && mayUseLocalTpmDevice
+          && config.security.tpm2.tssGroup == null
+        );
+        message = "services.himmelblau: TPM device access requires security.tpm2.tssGroup to be set.";
+      }
+    ];
+
     environment.etc."himmelblau/himmelblau.conf".source = configFile;
 
     systemd.tmpfiles.rules = [
       "d /var/cache/nss-himmelblau 0755 root root -"
+      "d /var/cache/himmelblau-policies 0600 root root -"
     ];
 
     programs.firefox = {
@@ -163,6 +217,19 @@ in
           rules =
             let
               super = config.security.pam.services.${service}.rules;
+              # nixpkgs adds a second, earlier pam_unix rule named
+              # "unix-early" whenever something downstream needs the
+              # password already cached (GNOME keyring, fscrypt,
+              # kwallet, ...). It prompts, and it displaces the main
+              # unix rule to a much later order, so anchoring only to
+              # the main rule puts himmelblau behind a password prompt
+              # and defeats the device code flow. Anchor to whichever
+              # pam_unix rule comes first.
+              authUnixOrder =
+                if super.auth ? unix-early then
+                  lib.min super.auth.unix-early.order super.auth.unix.order
+                else
+                  super.auth.unix.order;
             in
             {
               account.himmelblau = {
@@ -173,7 +240,7 @@ in
                 settings.debug = cfg.debugFlag;
               };
               auth.himmelblau = {
-                order = super.auth.unix.order - 10;
+                order = authUnixOrder - 10;
                 control = "sufficient";
                 modulePath = "${cfg.pamPackage.lib}/lib/libpam_himmelblau.so";
                 settings.mfa_poll_prompt = cfg.mfaSshWorkaroundFlag && service == "sshd";
@@ -198,16 +265,20 @@ in
           cfg.pamServices
           ++ lib.optional config.security.sudo.enable "sudo"
           ++ lib.optional config.security.doas.enable "doas"
+          ++ lib.optional config.security.polkit.enable "polkit-1"
           ++ lib.optional config.services.sshd.enable "sshd";
       in
       lib.genAttrs services genServiceCfg;
 
     systemd.user.services.himmelblau-broker = {
       description = "Himmelblau Authentication Broker";
+      after = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
       serviceConfig = {
         Type = "dbus";
         BusName = "com.microsoft.identity.broker1";
         ExecStart = "${cfg.brokerPackage}/bin/himmelblau_broker";
+        PassEnvironment = [ "DISPLAY" "WAYLAND_DISPLAY" "XAUTHORITY" ];
         Slice = "background.slice";
         TimeoutStopSec = 5;
         Restart = "on-failure";
@@ -217,12 +288,28 @@ in
 
     systemd.services =
       let
+        tpmAccessRequired = config.security.tpm2.enable && mayUseLocalTpmDevice;
+        commonAfter = [
+          "chronyd.service"
+          "ntpd.service"
+          "network-online.target"
+          "suspend.target"
+        ];
+        daemonAfter = commonAfter ++ [ "nscd.service" ]
+          ++ lib.optional config.security.tpm2.enable "himmelblau-hsm-pin-init.service"
+          ++ lib.optional tpmAccessRequired "tpm2-udev-trigger.service";
+        daemonSockets = [
+          "himmelblaud.socket"
+          "himmelblaud-tasks.socket"
+          "himmelblaud-broker.socket"
+        ];
         commonServiceConfig = {
           Type = "notify";
-          UMask = "0027";
           # SystemCallFilter = "@aio @basic-io @chown @file-system @io-event @network-io @sync";
           NoNewPrivileges = true;
+          PrivateTmp = true;
           PrivateDevices = true;
+          ProtectSystem = "strict";
           ProtectHostname = true;
           ProtectClock = true;
           ProtectKernelTunables = true;
@@ -240,55 +327,176 @@ in
             "chronyd.service"
             "ntpd.service"
             "network-online.target"
+            "nss-user-lookup.target"
+          ] ++ lib.optional config.security.tpm2.enable "himmelblau-hsm-pin-init.service"
+            ++ lib.optional tpmAccessRequired "tpm2-udev-trigger.service";
+          after = daemonAfter ++ daemonSockets;
+          requires = daemonSockets
+            ++ lib.optional config.security.tpm2.enable "himmelblau-hsm-pin-init.service";
+          before = [
+            "accounts-daemon.service"
+            "systemd-user-sessions.service"
+            "sshd.service"
+            "nss-user-lookup.target"
           ];
-          before = [ "accounts-daemon.service" ];
           wantedBy = [
             "multi-user.target"
             "accounts-daemon.service"
           ];
 
           upholds = [ "himmelblaud-tasks.service" ];
+          startLimitIntervalSec = 30;
+          startLimitBurst = 8;
           serviceConfig = commonServiceConfig // {
+            UMask = "0027";
             ExecStart =
               "${cfg.daemonPackage}/bin/himmelblaud --config ${configFile}"
               + lib.optionalString cfg.debugFlag " -d";
             Restart = "on-failure";
+            RestartSec = "500ms";
             WatchdogSec = "120s";
+            FileDescriptorStoreMax = 1;
+            FileDescriptorStorePreserve = "yes";
+            Sockets = daemonSockets;
             DynamicUser = "yes";
+            User = "himmelblaud";
             CacheDirectory = "himmelblaud"; # /var/cache/himmelblaud
-            RuntimeDirectory = "himmelblaud"; # /var/run/himmelblaud
             StateDirectory = "himmelblaud"; # /var/lib/himmelblaud
-            PrivateTmp = true;
-            # We have to disable this to allow tpmrm0 access for tpm binding.
-            PrivateDevices = false;
+            ConfigurationDirectory = "himmelblau";
+            # Expose host devices only when a TPM-backed HSM mode may need them.
+            PrivateDevices = !tpmAccessRequired;
+            DeviceAllow = lib.optional tpmAccessRequired "char-tpm rw";
+            SupplementaryGroups = lib.optional (
+              tpmAccessRequired && config.security.tpm2.tssGroup != null
+            ) config.security.tpm2.tssGroup;
+          } // lib.optionalAttrs config.security.tpm2.enable {
+            LoadCredentialEncrypted = "hsm-pin:/var/lib/himmelblaud/hsm-pin-nopcr.enc";
+            Environment = "HIMMELBLAU_HSM_PIN_PATH=%d/hsm-pin";
+          };
+        };
+
+        himmelblau-hsm-pin-init = lib.mkIf config.security.tpm2.enable {
+          description = "Himmelblau HSM PIN Initialization";
+          before = [ "himmelblaud.service" ];
+          after = [
+            "local-fs.target"
+            "systemd-tpm2-setup.service"
+            "tpm2-udev-trigger.service"
+          ];
+          wants = [
+            "systemd-tpm2-setup.service"
+            "tpm2-udev-trigger.service"
+          ];
+          wantedBy = [ "himmelblaud.service" ];
+          path = [
+            pkgs.coreutils
+            pkgs.gnugrep
+            pkgs.openssl
+            pkgs.systemd
+            pkgs.tpm2-tools
+          ];
+          unitConfig = {
+            DefaultDependencies = false;
+            RequiresMountsFor = [ "/var/lib/private/himmelblaud" ];
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            StateDirectory = "himmelblaud";
+            StateDirectoryMode = "0700";
+            BindPaths = "/run/systemd /var/lib/systemd";
+            ExecStart = "${cfg.daemonPackage}/libexec/himmelblau-init-hsm-pin";
+            RuntimeDirectory = "himmelblau-hsm-pin";
+            RuntimeDirectoryMode = "0700";
+            TemporaryFileSystem = "/run/himmelblau-hsm-pin:rw,mode=0700";
+            UMask = "0077";
           };
         };
 
         himmelblaud-tasks = {
           description = "Himmelblau Local Tasks";
+          after = commonAfter ++ [ "himmelblaud.service" ];
+          wants = [ "network-online.target" ];
           bindsTo = [ "himmelblaud.service" ];
           wantedBy = [ "multi-user.target" ];
+          startLimitIntervalSec = 30;
+          startLimitBurst = 8;
           path = [
             pkgs.shadow
             pkgs.bash
             pkgs.util-linux
           ];
           unitConfig = {
-            ConditionPathExists = "/var/run/himmelblaud/task_sock";
+            ConditionPathExists = "/run/himmelblaud/task_sock";
           };
           serviceConfig = commonServiceConfig // {
             ExecStart = "${cfg.daemonPackage}/bin/himmelblaud_tasks";
             Restart = "on-failure";
+            RestartSec = "1s";
             WatchdogSec = "120s";
             User = "root";
-            ProtectSystem = "strict";
-            CacheDirectory = "himmelblau-policies"; # /var/cache/himmelblau-policies
+            CacheDirectory = "nss-himmelblau";
+            ConfigurationDirectory = "himmelblau";
+            CapabilityBoundingSet = [
+              "CAP_CHOWN"
+              "CAP_FOWNER"
+              "CAP_DAC_OVERRIDE"
+              "CAP_DAC_READ_SEARCH"
+              "CAP_SETUID"
+              "CAP_SETGID"
+            ];
+            AmbientCapabilities = [ "CAP_SETUID" "CAP_SETGID" ];
+            InaccessiblePaths = [ "-/sys/firmware/efi/mok-variables" ];
             ReadWritePaths =
-              "/home /var/run/himmelblaud /tmp /etc/krb5.conf.d /etc /var/lib /var/cache/nss-himmelblau /var/cache/himmelblau-policies";
-            RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+              "/home /run/himmelblaud /tmp /etc/krb5.conf.d /etc /var/lib /var/cache/nss-himmelblau /var/cache/himmelblau-policies";
+          };
+        };
+      };
+
+    systemd.sockets =
+      let
+        daemonAfter = config.systemd.services.himmelblaud.after;
+        commonSocket = {
+          after = lib.filter (unit: !(lib.hasSuffix ".socket" unit)) daemonAfter
+            ++ [ "sockets.target" ];
+          wants = [ "network-online.target" ];
+          before = [ "himmelblaud.service" ];
+          partOf = [ "himmelblaud.service" ];
+          unitConfig.DefaultDependencies = false;
+        };
+        commonSocketConfig = {
+          DirectoryMode = "0755";
+          Accept = false;
+          Service = "himmelblaud.service";
+        };
+      in
+      {
+        # Pulled in by the daemon, not sockets.target, to avoid early NSS boot hangs.
+        himmelblaud = commonSocket // {
+          description = "Himmelblau Authentication Daemon Socket";
+          socketConfig = commonSocketConfig // {
+            ListenStream = "/run/himmelblaud/socket";
+            FileDescriptorName = "himmelblaud";
+            SocketMode = "0666";
+          };
+        };
+        himmelblaud-tasks = commonSocket // {
+          description = "Himmelblau Daemon Task Socket";
+          socketConfig = commonSocketConfig // {
+            ListenStream = "/run/himmelblaud/task_sock";
+            FileDescriptorName = "himmelblaud-task";
+            SocketMode = "0600";
+            SocketUser = "root";
+            SocketGroup = "root";
+          };
+        };
+        himmelblaud-broker = commonSocket // {
+          description = "Himmelblau Daemon Broker Socket";
+          socketConfig = commonSocketConfig // {
+            ListenStream = "/run/himmelblaud/broker_sock";
+            FileDescriptorName = "himmelblaud-broker";
+            SocketMode = "0666";
           };
         };
       };
   };
-
 }

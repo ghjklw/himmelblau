@@ -54,7 +54,7 @@ use himmelblau_unix_common::pam::{Options, PamResultCode};
 use himmelblau_unix_common::reserved_ids::{
     is_systemd_dynamic_id, SYSTEMD_DYNAMIC_ID_MAX, SYSTEMD_DYNAMIC_ID_MIN,
 };
-use himmelblau_unix_common::tpm::{confidential_client_creds, open_tpm};
+use himmelblau_unix_common::tpm::{confidential_client_creds, open_tpm, resolve_hsm_type};
 use himmelblau_unix_common::tpm_init;
 use himmelblau_unix_common::unix_config::HsmType;
 use himmelblau_unix_common::unix_proto::{ClientRequest, ClientResponse};
@@ -68,8 +68,7 @@ use kanidm_hsm_crypto::glue::{
 };
 use kanidm_hsm_crypto::structures::{LoadableRS256Key, SealedData};
 use kanidm_hsm_crypto::{
-    provider::BoxedDynTpm, provider::SoftTpm, provider::Tpm,
-    structures::LoadableMsDeviceEnrolmentKey, structures::LoadableMsOapxbcRsaKey,
+    provider::Tpm, structures::LoadableMsDeviceEnrolmentKey, structures::LoadableMsOapxbcRsaKey,
 };
 use rpassword::read_password;
 use serde::Deserialize;
@@ -419,11 +418,17 @@ async fn auth(app: &BrokerClientApplication, account_id: &str) -> Option<UserTok
         .as_ref()
         .map(|c| c.get_enable_passwordless())
         .unwrap_or(true);
-    let auth_options = if enable_passwordless {
-        vec![AuthOption::Passwordless]
-    } else {
-        vec![]
-    };
+    let use_intune_auth_resource = config
+        .as_ref()
+        .map(|c| c.get_use_intune_auth_resource())
+        .unwrap_or(false);
+    let mut auth_options = vec![];
+    if enable_passwordless {
+        auth_options.push(AuthOption::Passwordless);
+    }
+    if use_intune_auth_resource {
+        auth_options.push(AuthOption::IntuneEnable);
+    }
     let auth_init = match app.check_user_exists(account_id, &auth_options).await {
         Ok(auth_init) => auth_init,
         Err(e) => {
@@ -442,7 +447,7 @@ async fn auth(app: &BrokerClientApplication, account_id: &str) -> Option<UserTok
     debug!("User {} exists? {}", &account_id, exists);
 
     let password = if !auth_init.passwordless() {
-        print!("{} password: ", &account_id);
+        print!("{} password: ", account_id);
         if io::stdout().flush().is_err() {
             error!("Failed flushing stdout");
             return None;
@@ -473,7 +478,7 @@ async fn auth(app: &BrokerClientApplication, account_id: &str) -> Option<UserTok
         Ok(mfa) => mfa,
         Err(e) => match e {
             MsalError::PasswordRequired => {
-                print!("{} password: ", &account_id);
+                print!("{} password: ", account_id);
                 if io::stdout().flush().is_err() {
                     error!("Failed flushing stdout");
                     return None;
@@ -605,13 +610,14 @@ async fn confidential_client_access_token(
         }
     } else if let Some(domain) = domain {
         domain
-    } else {
+    } else if let Some(domain) = cfg.get_configured_entra_domain() {
         // Attempt using the default domain
         debug!(?domain, "Using default domain");
-        cfg.get_configured_domains()[0].clone()
+        domain
+    } else {
+        error!("No domain is configured");
+        return None;
     };
-
-    let (auth_value, mut tpm) = tpm_init!(cfg, return None);
 
     let db = match Db::new(&cfg.get_db_path()) {
         Ok(db) => db,
@@ -620,6 +626,8 @@ async fn confidential_client_access_token(
             return None;
         }
     };
+
+    let (auth_value, mut tpm) = tpm_init!(cfg, db.get_loadable_hsm_key(), return None);
 
     // Fetch the machine key
     let loadable_machine_key = tpm_loadable_machine_key!(db, tpm, auth_value, false, return None);
@@ -847,8 +855,6 @@ async fn main() -> ExitCode {
 
     macro_rules! obtain_host_data {
         ($domain:expr, $cfg:ident) => {{
-            let (auth_value, mut tpm) = tpm_init!($cfg, return ExitCode::FAILURE);
-
             let db = match Db::new(&$cfg.get_db_path()) {
                 Ok(db) => db,
                 Err(e) => {
@@ -856,6 +862,9 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+
+            let (auth_value, mut tpm) =
+                tpm_init!($cfg, db.get_loadable_hsm_key(), return ExitCode::FAILURE);
 
             // Fetch the machine key
             let loadable_machine_key = tpm_loadable_machine_key!(
@@ -1010,7 +1019,8 @@ async fn main() -> ExitCode {
                                     if let Ok(Account { username, .. }) = serde_json::from_value::<Account>(account.clone()) {
                                         if $account_id.is_none() || $account_id.clone().map(|s| s.to_lowercase()).as_ref().unwrap_or(&"".to_string()) == &username.to_lowercase() {
                                             if let Ok(cfg) = HimmelblauConfig::new(Some(DEFAULT_CONFIG_PATH)) {
-                                                let (graph, _, authority) = init!(cfg, Some(username), None);
+                                                let (graph, domain, authority) = init!(cfg, Some(username), None);
+                                                let sso_url = format!("https://{}/", cfg.get_authority_host(&domain));
                                                 if let Ok(token_val) = broker.acquire_token_silently(
                                                     "0.0", &session_id,
                                                     &json!({
@@ -1023,7 +1033,7 @@ async fn main() -> ExitCode {
                                                             "clientId": client_id,
                                                             "redirectUri": "https://login.microsoftonline.com/common/oauth2/nativeclient",
                                                             "requestedScopes": $scopes,
-                                                            "ssoUrl": "https://login.microsoftonline.com/"
+                                                            "ssoUrl": sso_url
                                                         }
                                                     })
                                                 ).await {
@@ -1113,8 +1123,6 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let (auth_value, mut tpm) = tpm_init!(cfg, return ExitCode::FAILURE);
-
             let db = match Db::new(&cfg.get_db_path()) {
                 Ok(db) => db,
                 Err(e) => {
@@ -1122,6 +1130,9 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+
+            let (auth_value, mut tpm) =
+                tpm_init!(cfg, db.get_loadable_hsm_key(), return ExitCode::FAILURE);
 
             // Fetch the machine key
             let loadable_machine_key =
@@ -1315,8 +1326,6 @@ async fn main() -> ExitCode {
                 }
             };
 
-            let (auth_value, mut tpm) = tpm_init!(cfg, return ExitCode::FAILURE);
-
             let db = match Db::new(&cfg.get_db_path()) {
                 Ok(db) => db,
                 Err(e) => {
@@ -1324,6 +1333,9 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+
+            let (auth_value, mut tpm) =
+                tpm_init!(cfg, db.get_loadable_hsm_key(), return ExitCode::FAILURE);
 
             // Fetch the machine key
             let loadable_machine_key =
@@ -2325,6 +2337,25 @@ async fn main() -> ExitCode {
                 }
             };
 
+            let existing_machine_key = match Db::open_read_only(&cfg.get_db_path()) {
+                Ok(Some(db)) => match db.get_loadable_hsm_key().await {
+                    Ok(machine_key) => machine_key,
+                    Err(e) => {
+                        error!("Failed loading HSM machine key: {:?}", e);
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    error!("Failed loading Himmelblau cache: {:?}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let configured_hsm_type = cfg.get_hsm_type();
+            let effective_hsm_type =
+                resolve_hsm_type(&configured_hsm_type, existing_machine_key.as_ref());
+            let soft_fallback_available = effective_hsm_type == HsmType::TpmIfPossible;
+
             // Check whether the HSM PIN credential is TPM-bound via systemd-creds.
             // This is reliable evidence of TPM involvement regardless of hsm_type.
             let unencrypted_pin_present = match PathBuf::from_str(&cfg.get_hsm_pin_path()) {
@@ -2337,16 +2368,12 @@ async fn main() -> ExitCode {
             };
             let pin_tpm_bound = encrypted_pin_present && !unencrypted_pin_present;
 
-            // Actually attempt to open the hardware TPM to verify it is reachable
-            // and the compiled binary has the tpm feature enabled. Reading the
-            // config string alone is not sufficient — it may say "tpm" while the
-            // daemon silently fell back to SoftTpm (e.g. after a Soft→TPM migration
-            // without clearing HSM key material, or on a system where the SRK has
-            // not been provisioned).
-            let hw_tpm_opened = open_tpm(&cfg.get_tpm_tcti_name()).is_some();
-
-            match cfg.get_hsm_type() {
+            match effective_hsm_type {
                 HsmType::Tpm | HsmType::TpmIfPossible => {
+                    // Actually attempt to open the hardware TPM to verify it is reachable
+                    // and the compiled binary has the tpm feature enabled.
+                    let hw_tpm_opened = open_tpm(&cfg.get_tpm_tcti_name()).is_some();
+
                     if hw_tpm_opened {
                         if pin_tpm_bound {
                             println!(
@@ -2369,16 +2396,36 @@ async fn main() -> ExitCode {
                         );
                         println!(
                             "  hsm_type = {} in config, but opening the TPM device failed.",
-                            cfg.get_hsm_type()
+                            configured_hsm_type
                         );
-                        println!(
-                            "  The daemon may be running in SoftTpm fallback mode. \
-                             Check that the tpm feature was compiled in and /dev/tpmrm0 is accessible."
-                        );
+                        if soft_fallback_available {
+                            println!(
+                                "  The daemon may be running in SoftTpm fallback mode. \
+                                 Check that the tpm feature was compiled in and /dev/tpmrm0 is accessible."
+                            );
+                        } else if configured_hsm_type == HsmType::TpmIfPossible {
+                            println!(
+                                "  The persisted TPM-backed machine key prevents SoftTpm fallback. \
+                                 The daemon cannot start until the TPM is reachable."
+                            );
+                        } else {
+                            println!("  The daemon cannot start until the TPM is reachable.");
+                        }
                     }
                 }
                 HsmType::Soft => {
-                    if pin_tpm_bound {
+                    let tpm_available = configured_hsm_type == HsmType::TpmIfPossible
+                        && open_tpm(&cfg.get_tpm_tcti_name()).is_some();
+
+                    if tpm_available {
+                        println!(
+                            "Himmelblau TPM state: \x1b[33mTPM available but not in use\x1b[0m \
+                             (existing software machine key selects the Soft HSM)"
+                        );
+                        if pin_tpm_bound {
+                            println!("  HSM PIN is TPM-bound via systemd-creds.");
+                        }
+                    } else if pin_tpm_bound {
                         println!(
                             "Himmelblau TPM state: \x1b[33mSoft HSM, but HSM PIN is TPM-bound \
                              via systemd-creds\x1b[0m"
@@ -2471,6 +2518,11 @@ mod tests {
     use super::HimmelblauUnixParser;
     use super::{insert_module_line, preserve_numeric_account_success};
     use clap::CommandFactory;
+    use himmelblau_unix_common::db::{Cache, CacheTxn, Db};
+    use himmelblau_unix_common::tpm::resolve_hsm_type;
+    use himmelblau_unix_common::unix_config::HsmType;
+    use kanidm_hsm_crypto::provider::{BoxedDynTpm, SoftTpm, Tpm};
+    use kanidm_hsm_crypto::AuthValue;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2500,6 +2552,62 @@ mod tests {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err.into()),
         }
+    }
+
+    #[tokio::test]
+    async fn tpm_status_uses_persisted_soft_machine_key() -> anyhow::Result<()> {
+        let db = Db::new("").map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(
+            resolve_hsm_type(
+                &HsmType::TpmIfPossible,
+                db.get_loadable_hsm_key()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                    .as_ref(),
+            ),
+            HsmType::TpmIfPossible
+        );
+
+        let hsm_pin = AuthValue::generate().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let auth_value =
+            AuthValue::try_from(hsm_pin.as_bytes()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut hsm = BoxedDynTpm::new(SoftTpm::new());
+        let loadable_machine_key = hsm
+            .root_storage_key_create(&auth_value)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut dbtxn = db.write().await;
+        dbtxn.migrate().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        dbtxn
+            .insert_hsm_machine_key(&loadable_machine_key)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        dbtxn.commit().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let existing_machine_key = db
+            .get_loadable_hsm_key()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(
+            resolve_hsm_type(&HsmType::TpmIfPossible, existing_machine_key.as_ref()),
+            HsmType::Soft
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tpm_status_does_not_create_missing_cache() -> anyhow::Result<()> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "aad-tool-tpm-status-missing-cache-{}-{}.db",
+            std::process::id(),
+            nanos
+        ));
+        assert!(!path.exists());
+
+        let db = Db::open_read_only(path.to_str().unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(db.is_none());
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

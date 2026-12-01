@@ -21,11 +21,14 @@ use crate::constants::ID_MAP_CACHE;
 use crate::db::KeyStoreTxn;
 use crate::i18n::{tr, tr_fmt};
 use crate::idmap_cache::StaticIdCache;
-use crate::idprovider::common::build_online_probe_client;
 use crate::idprovider::common::flip_displayname_comma;
 use crate::idprovider::common::should_block_hello_pin_attempts;
 use crate::idprovider::common::KeyType;
 use crate::idprovider::common::TotpEnrollmentRecord;
+use crate::idprovider::common::{
+    build_online_probe_client, oidc_group_claims_from_value, oidc_user_token_from_claims,
+    OidcUserInfoClaims,
+};
 use crate::idprovider::common::{BadPinCounter, RefreshCache, RefreshCacheEntry};
 use crate::idprovider::interface::{
     tpm, AuthCacheAction, AuthCredHandler, AuthRequest, AuthResult, CacheState, GroupToken, Id,
@@ -37,7 +40,7 @@ use crate::{
     impl_change_auth_token, impl_check_online, impl_create_decoupled_hello_key,
     impl_handle_hello_pin_totp_auth, impl_himmelblau_hello_key_helpers,
     impl_himmelblau_offline_auth_init, impl_himmelblau_offline_auth_step,
-    impl_himmelblau_try_unseal, impl_offline_break_glass, impl_setup_hello_totp,
+    impl_himmelblau_try_unseal, impl_offline_break_glass, impl_probe_online, impl_setup_hello_totp,
     impl_unix_user_access, load_cached_prt_for_try_unseal_no_op, load_cached_prt_no_op,
     no_op_prt_token_fetch, oidc_refresh_token_token_fetch,
 };
@@ -67,15 +70,14 @@ use openidconnect::core::{
     CoreSubjectIdentifierType,
 };
 use openidconnect::{
-    AdditionalClaims, AdditionalProviderMetadata, AuthType, ClientId, DeviceAuthorizationResponse,
+    AdditionalProviderMetadata, AuthType, ClientId, DeviceAuthorizationResponse,
     DeviceAuthorizationUrl, EmptyAdditionalClaims, EmptyExtraDeviceAuthorizationFields,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, IssuerUrl, OAuth2TokenResponse,
-    ProviderMetadata, Scope, UserInfoClaims,
+    ProviderMetadata, Scope,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::net::UnixStream;
@@ -328,6 +330,8 @@ fn pam_auth_request_kind(pam_next_req: &PamAuthRequest) -> &'static str {
         PamAuthRequest::HelloTOTP { .. } => "hello_totp",
         PamAuthRequest::Fido { .. } => "fido",
         PamAuthRequest::FidoUnavailable => "fido_unavailable",
+        PamAuthRequest::WebAuthn { .. } => "webauthn",
+        PamAuthRequest::WebAuthnUnavailable => "webauthn_unavailable",
     }
 }
 
@@ -341,6 +345,7 @@ fn auth_request_kind(auth_req: &AuthRequest) -> &'static str {
         AuthRequest::SetupPin { .. } => "setup_pin",
         AuthRequest::Pin => "pin",
         AuthRequest::Fido { .. } => "fido",
+        AuthRequest::WebAuthn { .. } => "webauthn",
         AuthRequest::ChangePassword { .. } => "change_password",
         AuthRequest::InitDenied { .. } => "init_denied",
     }
@@ -740,6 +745,7 @@ fn auth_request_from_orchestrator_inputs(
             "Selected input prompt from orchestrator inputs"
         );
         return AuthRequest::Input {
+            enrollment: None,
             msg,
             echo_on: matches!(input.input_type, OrchestratorInputType::Text),
         };
@@ -754,6 +760,7 @@ fn auth_request_from_orchestrator_inputs(
             "Selected MFAPoll prompt from orchestrator confirmation input"
         );
         return AuthRequest::MFAPoll {
+            enrollment: None,
             msg: input
                 .prompt
                 .clone()
@@ -765,6 +772,7 @@ fn auth_request_from_orchestrator_inputs(
 
     debug!("No explicit orchestrator input matched; defaulting to MFAPoll waiting prompt");
     AuthRequest::MFAPoll {
+        enrollment: None,
         msg: tr("Waiting for browser authentication to complete..."),
         polling_interval: poll_interval_secs,
         show_push_hint: false,
@@ -876,18 +884,63 @@ fn orchestrator_inputs_from_pam_request(
 #[cfg(test)]
 mod tests {
     use super::{
-        auth_request_from_orchestrator_inputs, mfa_from_oidc_device, oidc_account_id_from_userinfo,
-        oidc_refresh_failure_state, oidc_should_prompt_hello_setup,
+        auth_request_from_orchestrator_inputs, mfa_from_oidc_device, oidc_cache_refresh_token,
+        oidc_hello_refresh_token_candidates, oidc_refresh_failure_state,
+        oidc_refresh_token_rejected, oidc_should_prompt_hello_setup,
         orchestrator_inputs_from_pam_request, parse_oidc_mfa_extra_data,
-        ropc_is_invalid_credentials, serialize_oidc_mfa_extra_data,
-        validated_password_cache_action, OidcMfaExtraData, OidcUserInfoClaims,
+        resolve_device_authorization_endpoint, ropc_is_invalid_credentials,
+        serialize_oidc_mfa_extra_data, validated_password_cache_action, DeviceAuthorizationUrl,
+        DeviceEndpointProviderMetadata, OidcMfaExtraData, OidcTokenResponse, OidcUserInfoClaims,
         OrchestratorFlowState, OrchestratorInputType, OrchestratorRequiredInput,
     };
+    use crate::idprovider::common::oidc_account_id_from_userinfo;
+    use crate::idprovider::common::{RefreshCache, RefreshCacheEntry};
     use crate::idprovider::interface::{AuthCacheAction, AuthRequest, AuthResult, UserTokenState};
     use crate::unix_proto::PamAuthRequest;
     use himmelblau::error::{ErrorResponse, MsalError};
     use oauth2::DeviceAuthorizationResponse;
     use serde_json::json;
+
+    #[test]
+    fn oidc_device_endpoint_metadata_is_optional() {
+        let metadata: DeviceEndpointProviderMetadata = serde_json::from_value(json!({})).unwrap();
+        assert!(metadata.device_authorization_endpoint.is_none());
+    }
+
+    #[test]
+    fn oidc_device_endpoint_prefers_discovery_then_configuration_and_requires_https() {
+        let discovered =
+            DeviceAuthorizationUrl::new("https://idp.example/discovered".into()).unwrap();
+        let configured = "https://idp.example/configured".to_string();
+
+        let endpoint = resolve_device_authorization_endpoint(
+            Some(discovered.clone()),
+            Some(configured.clone()),
+        )
+        .unwrap();
+        assert_eq!(endpoint, discovered);
+
+        let endpoint = resolve_device_authorization_endpoint(None, Some(configured)).unwrap();
+        assert_eq!(endpoint.as_str(), "https://idp.example/configured");
+
+        let insecure_discovered =
+            DeviceAuthorizationUrl::new("http://idp.example/discovered".into()).unwrap();
+        assert!(resolve_device_authorization_endpoint(
+            Some(insecure_discovered),
+            Some("https://idp.example/configured".to_string())
+        )
+        .is_none());
+        assert!(resolve_device_authorization_endpoint(
+            None,
+            Some("http://idp.example/configured".to_string())
+        )
+        .is_none());
+        assert!(
+            resolve_device_authorization_endpoint(None, Some("not a valid URL".to_string()))
+                .is_none()
+        );
+        assert!(resolve_device_authorization_endpoint(None, None).is_none());
+    }
 
     #[test]
     fn oidc_group_claims_extract_keycloak_groups_and_roles() {
@@ -985,6 +1038,81 @@ mod tests {
                 UserTokenState::UseCached
             ));
         }
+    }
+
+    #[test]
+    fn oidc_refresh_token_rejected_only_for_invalid_grant() {
+        let rejected = |error: &str| {
+            oidc_refresh_token_rejected(&MsalError::AcquireTokenFailed(ErrorResponse {
+                error: error.to_string(),
+                error_description: "provider rejected the request".to_string(),
+                suberror: None,
+                error_codes: vec![],
+            }))
+        };
+        assert!(rejected("invalid_grant"));
+        assert!(!rejected("invalid_client"));
+        assert!(!rejected("server_error"));
+        assert!(!oidc_refresh_token_rejected(&MsalError::RequestFailed(
+            "offline".to_string()
+        )));
+    }
+
+    #[test]
+    fn oidc_hello_refresh_token_candidates_prefer_in_memory_token() {
+        // A background refresh rotated the token in memory after the PIN
+        // login sealed the previous one (#1874).
+        assert_eq!(
+            oidc_hello_refresh_token_candidates(
+                Some("rotated".to_string()),
+                Some("sealed".to_string())
+            ),
+            vec!["rotated".to_string(), "sealed".to_string()]
+        );
+        assert_eq!(
+            oidc_hello_refresh_token_candidates(Some("same".to_string()), Some("same".to_string())),
+            vec!["same".to_string()]
+        );
+        // After a daemon restart only the sealed token is left.
+        assert_eq!(
+            oidc_hello_refresh_token_candidates(None, Some("sealed".to_string())),
+            vec!["sealed".to_string()]
+        );
+        assert_eq!(
+            oidc_hello_refresh_token_candidates(Some("in-memory".to_string()), None),
+            vec!["in-memory".to_string()]
+        );
+        assert!(oidc_hello_refresh_token_candidates(None, None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn oidc_exchanged_refresh_token_replaces_in_memory_token() {
+        // A PIN login sealed the rotated token, then a later step failed. The
+        // next PIN login must not present the revoked token first (#1874).
+        let cache = RefreshCache::new();
+        cache
+            .add(
+                "user@example.com",
+                &RefreshCacheEntry::RefreshToken("consumed".to_string()),
+            )
+            .await;
+        let token: OidcTokenResponse = serde_json::from_value(json!({
+            "access_token": "access",
+            "token_type": "bearer",
+            "refresh_token": "rotated",
+        }))
+        .unwrap();
+
+        oidc_cache_refresh_token(&cache, "user@example.com", &token).await;
+
+        let in_memory = match cache.refresh_token("user@example.com").await {
+            Ok(RefreshCacheEntry::RefreshToken(refresh_token)) => Some(refresh_token),
+            _ => None,
+        };
+        assert_eq!(
+            oidc_hello_refresh_token_candidates(in_memory, Some("rotated".to_string())),
+            vec!["rotated".to_string()]
+        );
     }
 
     #[test]
@@ -1297,7 +1425,11 @@ mod tests {
 
         let request = auth_request_from_orchestrator_inputs(&required_inputs, 2);
         match request {
-            AuthRequest::Input { msg, echo_on } => {
+            AuthRequest::Input {
+                enrollment: _,
+                msg,
+                echo_on,
+            } => {
                 assert_eq!(msg, "Email");
                 assert!(echo_on);
             }
@@ -1317,7 +1449,11 @@ mod tests {
 
         let request = auth_request_from_orchestrator_inputs(&required_inputs, 2);
         match request {
-            AuthRequest::Input { msg, echo_on } => {
+            AuthRequest::Input {
+                enrollment: _,
+                msg,
+                echo_on,
+            } => {
                 assert_eq!(msg, "OTP");
                 assert!(!echo_on);
             }
@@ -1338,6 +1474,7 @@ mod tests {
         let request = auth_request_from_orchestrator_inputs(&required_inputs, 5);
         match request {
             AuthRequest::MFAPoll {
+                enrollment: _,
                 msg,
                 polling_interval,
                 show_push_hint,
@@ -1462,10 +1599,34 @@ const OFFLINE_NEXT_CHECK: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct DeviceEndpointProviderMetadata {
-    device_authorization_endpoint: DeviceAuthorizationUrl,
+    #[serde(default)]
+    device_authorization_endpoint: Option<DeviceAuthorizationUrl>,
 }
 
 impl AdditionalProviderMetadata for DeviceEndpointProviderMetadata {}
+
+fn resolve_device_authorization_endpoint(
+    discovered: Option<DeviceAuthorizationUrl>,
+    configured: Option<String>,
+) -> Option<DeviceAuthorizationUrl> {
+    let endpoint = discovered.or_else(|| {
+        configured.and_then(|endpoint| match DeviceAuthorizationUrl::new(endpoint) {
+            Ok(endpoint) => Some(endpoint),
+            Err(error) => {
+                error!(
+                    ?error,
+                    "Invalid configured OIDC device authorization endpoint"
+                );
+                None
+            }
+        })
+    })?;
+    if endpoint.url().scheme() != "https" {
+        error!("OIDC device authorization endpoint must use HTTPS");
+        return None;
+    }
+    Some(endpoint)
+}
 
 type DeviceProviderMetadata = ProviderMetadata<
     DeviceEndpointProviderMetadata,
@@ -1501,12 +1662,6 @@ type OidcTokenResponse = StandardTokenResponse<
     >,
     BasicTokenType,
 >;
-
-#[derive(Debug, Deserialize, Serialize)]
-struct OidcAdditionalUserInfoClaims(HashMap<String, Value>);
-impl AdditionalClaims for OidcAdditionalUserInfoClaims {}
-
-type OidcUserInfoClaims = UserInfoClaims<OidcAdditionalUserInfoClaims, CoreGenderClaim>;
 
 pub trait OidcTokenResponseExt {
     fn into_unix_user_token(self) -> Result<UnixUserToken, MsalError>;
@@ -1661,110 +1816,6 @@ fn oidc_should_prompt_hello_setup(
     hello_enabled && !no_hello_pin && hello_key_missing && has_refresh_token
 }
 
-fn value_type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-fn oidc_claim_string(userinfo_json: &Value, claim: &str) -> Option<String> {
-    match userinfo_json.get(claim) {
-        Some(Value::String(value)) if !value.is_empty() => Some(value.to_string()),
-        Some(value) => {
-            if matches!(value, Value::String(_)) {
-                warn!(
-                    claim,
-                    "OIDC account ID claim is present but is an empty string"
-                );
-            } else {
-                warn!(
-                    claim,
-                    value_type = value_type_name(value),
-                    "OIDC account ID claim is present but is not a string"
-                );
-            }
-            None
-        }
-        None => None,
-    }
-}
-
-fn oidc_fallback_account_id(userinfo: &OidcUserInfoClaims) -> Option<String> {
-    userinfo
-        .preferred_username()
-        .map(|username| username.to_string())
-        .filter(|username| !username.is_empty())
-        .or_else(|| {
-            userinfo
-                .email()
-                .map(|email| email.to_string())
-                .filter(|email| !email.is_empty())
-        })
-}
-
-fn oidc_account_id_from_userinfo(
-    userinfo: &OidcUserInfoClaims,
-    configured_claims: &[String],
-    strip_at_suffix: bool,
-) -> Result<String, IdpError> {
-    let account_id = if configured_claims.is_empty() {
-        oidc_fallback_account_id(userinfo).ok_or_else(|| {
-            error!("Missing non-empty preferred_username and email claims in userinfo");
-            IdpError::BadRequest
-        })?
-    } else {
-        let userinfo_json = serde_json::to_value(userinfo).map_err(|e| {
-            error!(?e, "Failed to serialize OIDC userinfo claims");
-            IdpError::BadRequest
-        })?;
-
-        let mut configured_account_id = None;
-        for claim in configured_claims {
-            if let Some(account_id) = oidc_claim_string(&userinfo_json, claim) {
-                configured_account_id = Some(account_id);
-                break;
-            }
-        }
-
-        if let Some(account_id) = configured_account_id {
-            account_id
-        } else {
-            warn!(
-                claims = ?configured_claims,
-                "Configured OIDC account ID claims did not match any non-empty string userinfo claim; falling back to preferred_username, then email"
-            );
-
-            oidc_fallback_account_id(userinfo).ok_or_else(|| {
-                error!(
-                    claims = ?configured_claims,
-                    "Configured OIDC account ID claims did not match and fallback preferred_username/email claims are missing or empty"
-                );
-                IdpError::BadRequest
-            })?
-        }
-    };
-
-    if strip_at_suffix {
-        let account_id = account_id
-            .split_once('@')
-            .map(|(local, _)| local.to_string())
-            .unwrap_or(account_id);
-        if account_id.is_empty() {
-            error!("OIDC account ID is empty after stripping @suffix");
-            Err(IdpError::BadRequest)
-        } else {
-            Ok(account_id)
-        }
-    } else {
-        Ok(account_id)
-    }
-}
-
 fn validated_password_cache_action(
     auth_result: &AuthResult,
     breakglass_enabled: bool,
@@ -1787,46 +1838,6 @@ fn validated_password_cache_action(
         },
         None => AuthCacheAction::None,
     }
-}
-
-fn oidc_extract_claim_string(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() || value.contains(':') || value.chars().any(char::is_control) {
-        None
-    } else {
-        Some(value.to_string())
-    }
-}
-
-fn oidc_claim_strings(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::String(group)) => oidc_extract_claim_string(group).into_iter().collect(),
-        Some(Value::Array(groups)) => groups
-            .iter()
-            .filter_map(|group| group.as_str().and_then(oidc_extract_claim_string))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn oidc_group_claims_from_value(claims: &Value) -> Vec<String> {
-    let mut groups = oidc_claim_strings(claims.get("groups"));
-
-    if let Some(Value::Object(realm_access)) = claims.get("realm_access") {
-        groups.extend(oidc_claim_strings(realm_access.get("roles")));
-    }
-
-    if let Some(Value::Object(resource_access)) = claims.get("resource_access") {
-        for resource in resource_access.values() {
-            if let Value::Object(resource_claims) = resource {
-                groups.extend(oidc_claim_strings(resource_claims.get("roles")));
-            }
-        }
-    }
-
-    groups.sort();
-    groups.dedup();
-    groups
 }
 
 async fn oidc_userinfo_from_claims(
@@ -1875,39 +1886,49 @@ async fn oidc_userinfo_from_claims(
     Ok((userinfo, group_claims))
 }
 
-fn oidc_group_tokens_from_claims(
-    group_claims: Vec<String>,
-    idmap: &Idmap,
-    tenant_id: &Uuid,
-) -> Vec<GroupToken> {
-    group_claims
-        .into_iter()
-        .filter_map(|group| {
-            let uuid = Uuid::new_v5(tenant_id, group.as_bytes());
-            let gidnumber = match idmap.gen_to_unix(&tenant_id.to_string(), &group) {
-                Ok(gidnumber) => gidnumber,
-                Err(e) => {
-                    error!(?e, group = %group, "Failed mapping OIDC group claim");
-                    return None;
-                }
-            };
-
-            Some(GroupToken {
-                name: group.clone(),
-                spn: group,
-                uuid,
-                gidnumber,
-            })
-        })
-        .collect()
+fn oidc_refresh_token_rejected(error: &MsalError) -> bool {
+    matches!(error, MsalError::AcquireTokenFailed(response) if response.error == "invalid_grant")
 }
 
 fn oidc_refresh_failure_state(error: &MsalError) -> UserTokenState {
-    match error {
-        MsalError::AcquireTokenFailed(response) if response.error == "invalid_grant" => {
-            UserTokenState::NotFound
+    if oidc_refresh_token_rejected(error) {
+        UserTokenState::NotFound
+    } else {
+        UserTokenState::UseCached
+    }
+}
+
+/// Order the refresh tokens to try for an online Hello PIN authentication:
+/// the in-memory token first, because a background refresh rotates it without
+/// re-sealing, then the sealed token if it differs.
+fn oidc_hello_refresh_token_candidates(
+    in_memory: Option<String>,
+    sealed: Option<String>,
+) -> Vec<String> {
+    let mut candidates: Vec<String> = in_memory.into_iter().collect();
+    if let Some(sealed) = sealed {
+        if !candidates.contains(&sealed) {
+            candidates.push(sealed);
         }
-        _ => UserTokenState::UseCached,
+    }
+    candidates
+}
+
+/// Cache the refresh token returned by a refresh-token exchange in memory.
+/// A rotating IdP has already revoked the token that was presented, so this
+/// runs before any later step can fail and leave the revoked token cached.
+async fn oidc_cache_refresh_token(
+    refresh_cache: &RefreshCache,
+    account_id: &str,
+    token: &OidcTokenResponse,
+) {
+    if let Some(refresh_token) = token.refresh_token() {
+        refresh_cache
+            .add(
+                account_id,
+                &RefreshCacheEntry::RefreshToken(refresh_token.secret().to_string()),
+            )
+            .await;
     }
 }
 
@@ -2002,8 +2023,17 @@ impl OidcApplication {
                 .device_authorization_endpoint
                 .clone();
 
+            let configured_device_endpoint =
+                config.lock().await.get_oidc_device_authorization_endpoint();
+
             // Create a public client: pass None for the client secret.
             // Whether this works depends on provider configuration. Many support it.
+            let device_endpoint =
+                resolve_device_authorization_endpoint(device_endpoint, configured_device_endpoint)
+                    .ok_or_else(|| {
+                        debug!("OIDC device authorization endpoint is not available");
+                        IdpError::BadRequest
+                    })?;
             let client = CoreClient::from_provider_metadata(provider_metadata, client_id, None)
                 .set_device_authorization_url(device_endpoint)
                 .set_auth_type(AuthType::RequestBody);
@@ -2352,61 +2382,17 @@ impl OidcApplication {
         group_claims.sort();
         group_claims.dedup();
 
-        let account_id =
-            oidc_account_id_from_userinfo(&userinfo, account_id_claims, strip_at_suffix)?;
-
-        let subject = userinfo.subject().to_string();
-        let object_id = uuid::Uuid::new_v5(tenant_id, subject.as_bytes());
-
-        let idmap_cache = StaticIdCache::new(ID_MAP_CACHE, false).map_err(|e| {
-            error!("Failed reading from the idmap cache: {:?}", e);
-            IdpError::BadRequest
-        })?;
-
-        let idmap = idmap.lock().await;
-        let oidc_groups = oidc_group_tokens_from_claims(group_claims, &idmap, tenant_id);
-
-        let (uid, gid) = match idmap_cache.get_user_by_name(&account_id) {
-            Some(user) => (user.uid, user.gid),
-            None => {
-                let gid = idmap
-                    .gen_to_unix(&tenant_id.to_string(), &account_id)
-                    .map_err(|e| {
-                        error!("{:?}", e);
-                        IdpError::BadRequest
-                    })?;
-                (gid, gid)
-            }
-        };
-
-        let displayname = userinfo
-            .name()
-            .and_then(|n| n.get(None))
-            .map(|n| n.to_string())
-            .unwrap_or_default();
-
-        let displayname = flip_displayname_comma(&displayname);
-
-        let mut groups = vec![GroupToken {
-            name: account_id.to_string(),
-            spn: account_id.to_string(),
-            uuid: object_id,
-            gidnumber: gid,
-        }];
-        groups.extend(oidc_groups);
-
-        Ok(UserToken {
-            name: account_id.to_string(),
-            spn: account_id.to_string(),
-            uuid: object_id,
-            real_gidnumber: Some(uid),
-            gidnumber: gid,
-            displayname,
-            shell: Some(shell),
-            groups,
-            tenant_id: Some(*tenant_id),
-            valid: true,
-        })
+        let mut claims = serde_json::to_value(&userinfo).map_err(|_| IdpError::BadRequest)?;
+        claims["groups"] = serde_json::json!(group_claims);
+        oidc_user_token_from_claims(
+            &claims,
+            shell,
+            idmap,
+            tenant_id,
+            account_id_claims,
+            strip_at_suffix,
+        )
+        .await
     }
 }
 
@@ -2419,10 +2405,10 @@ impl Default for OidcApplication {
 pub struct OidcProvider {
     config: Arc<Mutex<HimmelblauConfig>>,
     idmap: Arc<Mutex<Idmap>>,
-    state: Mutex<CacheState>,
+    pub(crate) state: Arc<Mutex<CacheState>>,
     client: OidcApplication,
-    refresh_cache: RefreshCache,
-    bad_pin_counter: BadPinCounter,
+    pub(crate) refresh_cache: Arc<RefreshCache>,
+    pub(crate) bad_pin_counter: Arc<BadPinCounter>,
     domain: String,
 }
 
@@ -2436,10 +2422,10 @@ impl OidcProvider {
         Ok(Self {
             config: cfg.clone(),
             idmap: idmap.clone(),
-            state: Mutex::new(CacheState::OfflineNextCheck(SystemTime::now())),
+            state: Arc::new(Mutex::new(CacheState::OfflineNextCheck(SystemTime::now()))),
             client: OidcApplication::new(),
-            refresh_cache: RefreshCache::new(),
-            bad_pin_counter: BadPinCounter::new(),
+            refresh_cache: Arc::new(RefreshCache::new()),
+            bad_pin_counter: Arc::new(BadPinCounter::new()),
             domain: domain.to_string(),
         })
     }
@@ -2458,8 +2444,8 @@ impl OidcProvider {
         Ok(Uuid::new_v5(&HIMMELBLAU_OIDC_NAMESPACE, issuer.as_bytes()))
     }
 
-    #[instrument(level = "debug", skip(self, _tpm))]
-    async fn attempt_online(&self, _tpm: &mut tpm::provider::BoxedDynTpm, now: SystemTime) -> bool {
+    #[instrument(level = "debug", skip(self))]
+    async fn attempt_online(&self, now: SystemTime) -> bool {
         if (self.delayed_init().await).is_err() {
             // Initialization failed. Report that the system is offline. We
             // can't proceed with initialization until the system is online.
@@ -2483,7 +2469,10 @@ impl OidcProvider {
             };
 
         let request_timeout = self.config.lock().await.get_request_timeout();
-        let client = match build_online_probe_client(request_timeout) {
+        let client = match build_online_probe_client(
+            request_timeout,
+            reqwest::redirect::Policy::default(),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 error!(?e, "Failed to build HTTP client for online check");
@@ -2704,6 +2693,7 @@ impl OidcProvider {
         let polling_interval = flow.polling_interval.unwrap_or(5000);
         Ok((
             AuthRequest::MFAPoll {
+                enrollment: None,
                 msg: flow.msg.clone(),
                 polling_interval: polling_interval / 1000,
                 show_push_hint: false,
@@ -2821,9 +2811,14 @@ impl OidcProvider {
 
 #[async_trait]
 impl IdProvider for OidcProvider {
-    #[instrument(level = "debug", skip(self, tpm))]
-    async fn check_online(&self, tpm: &mut tpm::provider::BoxedDynTpm, now: SystemTime) -> bool {
-        impl_check_online!(self, tpm, now)
+    #[instrument(level = "debug", skip(self, _tpm))]
+    async fn check_online(&self, _tpm: &mut tpm::provider::BoxedDynTpm, now: SystemTime) -> bool {
+        impl_check_online!(self, now)
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn probe_online(&self, _account_id: Option<&str>, now: SystemTime) -> bool {
+        impl_probe_online!(self, now)
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2981,7 +2976,7 @@ impl IdProvider for OidcProvider {
             }
         };
 
-        Ok(UserTokenState::Update(UserToken {
+        Ok(UserTokenState::LookupOnly(UserToken {
             name: account_id.to_string(),
             spn: account_id.to_string(),
             uuid: object_id,
@@ -3009,7 +3004,7 @@ impl IdProvider for OidcProvider {
         no_hello_pin: bool,
         force_reauth: bool,
         keystore: &mut D,
-        tpm: &mut tpm::provider::BoxedDynTpm,
+        _tpm: &mut tpm::provider::BoxedDynTpm,
         _machine_key: &tpm::structures::StorageKey,
         _shutdown_rx: &broadcast::Receiver<()>,
     ) -> Result<(AuthRequest, AuthCredHandler), IdpError> {
@@ -3083,7 +3078,7 @@ impl IdProvider for OidcProvider {
         } else {
             // Check if the network is even up prior to sending a PIN prompt,
             // otherwise we duplicate the PIN prompt when the network goes down.
-            if !self.attempt_online(tpm, SystemTime::now()).await {
+            if !self.attempt_online(SystemTime::now()).await {
                 // We are offline, fail the authentication now
                 return Err(IdpError::BadRequest);
             }
@@ -3165,7 +3160,24 @@ impl IdProvider for OidcProvider {
                 let token = if $keytype == KeyType::Decoupled {
                     // Check for and decrypt any cached tokens
                     let hello_refresh_token_tag = self.fetch_hello_refresh_token_key_tag(account_id);
-                    let refresh_token = if let Ok(Some(sealed_refresh_token)) = refresh_cache_entry {
+                    // A background refresh in unix_user_get rotates the refresh
+                    // token in memory only, so the in-memory token is the newest
+                    // one and the sealed token is only a fallback (e.g. after a
+                    // daemon restart).
+                    let mut refresh_cache_corrupted = false;
+                    let in_memory_refresh_token = match self.refresh_cache.refresh_token(account_id).await {
+                        Ok(RefreshCacheEntry::RefreshToken(refresh_token)) => Some(refresh_token),
+                        Ok(_) => {
+                            error!("Invalid refresh cache entry type");
+                            refresh_cache_corrupted = true;
+                            None
+                        }
+                        Err(e) => {
+                            debug!(?e, "No refresh token in mem cache");
+                            None
+                        }
+                    };
+                    let sealed_refresh_token = if let Ok(Some(sealed_refresh_token)) = refresh_cache_entry {
                         let pin = PinValue::new(&$cred).map_err(|e| {
                             error!("Failed initializing pin value: {:?}", e);
                             IdpError::Tpm
@@ -3184,52 +3196,52 @@ impl IdProvider for OidcProvider {
                                     error!("Failed converting refresh token to string: {:?}", e);
                                     IdpError::Tpm
                                 })?;
-                                refresh_token
-                            }
-                            Err(e) => match self.refresh_cache.refresh_token(account_id).await {
-                                Ok(RefreshCacheEntry::RefreshToken(refresh_token)) => refresh_token,
-                                Ok(_) => {
-                                    error!("Invalid refresh cache entry type");
-                                    return Ok((
-                                        AuthResult::Denied(tr("Session data corrupted. Please sign in again.")),
-                                        AuthCacheAction::None,
-                                    ));
-                                }
-                                Err(e2) => {
-                                    error!(?e, "Failed unsealing hello refresh token from TPM");
-                                    error!(?e2, "Failed retrieving refresh token from mem cache");
-                                    return Ok((
-                                        AuthResult::Denied(tr("Your session has expired. Please sign in again.")),
-                                        AuthCacheAction::None,
-                                    ));
-                                }
-                            },
-                        }
-                    } else {
-                        match self.refresh_cache.refresh_token(account_id).await {
-                            Ok(RefreshCacheEntry::RefreshToken(refresh_token)) => refresh_token,
-                            Ok(_) => {
-                                error!("Invalid refresh cache entry type");
-                                return Ok((
-                                    AuthResult::Denied(tr("Session data corrupted. Please sign in again.")),
-                                    AuthCacheAction::None,
-                                ));
+                                Some(refresh_token)
                             }
                             Err(e) => {
-                                error!(?e, "Failed retrieving refresh token from mem cache");
-                                return Ok((
-                                    AuthResult::Denied(tr("Your session has expired. Please sign in again.")),
-                                    AuthCacheAction::None,
-                                ));
+                                error!(?e, "Failed unsealing hello refresh token from TPM");
+                                None
                             }
                         }
+                    } else {
+                        None
+                    };
+                    let mut refresh_tokens = oidc_hello_refresh_token_candidates(
+                        in_memory_refresh_token,
+                        sealed_refresh_token,
+                    )
+                    .into_iter();
+                    let Some(refresh_token) = refresh_tokens.next() else {
+                        error!("No refresh token available for Hello PIN authentication");
+                        let msg = if refresh_cache_corrupted {
+                            tr("Session data corrupted. Please sign in again.")
+                        } else {
+                            tr("Your session has expired. Please sign in again.")
+                        };
+                        return Ok((AuthResult::Denied(msg), AuthCacheAction::None));
                     };
                     // We have a refresh token, exchange that for an access token
-                    match self.client.acquire_token_by_refresh_token(
+                    let mut exchange = self.client.acquire_token_by_refresh_token(
                         &refresh_token,
                         vec![],
-                    ).await {
+                    ).await;
+                    // An IdP that rotates refresh tokens revokes the older one, so
+                    // try the other cached token once before giving up on the session.
+                    if let Err(e) = &exchange {
+                        if oidc_refresh_token_rejected(e) {
+                            if let Some(refresh_token) = refresh_tokens.next() {
+                                warn!(?e, "Refresh token was rejected; retrying with the other cached refresh token");
+                                exchange = self.client.acquire_token_by_refresh_token(
+                                    &refresh_token,
+                                    vec![],
+                                ).await;
+                            }
+                        }
+                    }
+                    match exchange {
                         Ok(token) => {
+                            // The next PIN login presents the in-memory token first.
+                            oidc_cache_refresh_token(&self.refresh_cache, account_id, &token).await;
                             self.bad_pin_counter.reset_bad_pin_count(account_id).await;
                             token
                         },
@@ -4001,11 +4013,7 @@ impl IdProvider for OidcProvider {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn get_cachestate<D: KeyStoreTxn + Send>(
-        &self,
-        _account_id: Option<&str>,
-        _keystore: &mut D,
-    ) -> CacheState {
+    async fn get_cachestate(&self, _account_id: Option<&str>) -> CacheState {
         self.state.lock().await.clone()
     }
 

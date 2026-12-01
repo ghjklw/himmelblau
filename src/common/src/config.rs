@@ -20,14 +20,15 @@ use crate::i18n::tr;
 use crate::unix_passwd::parse_etc_passwd;
 use configparser::ini::Ini;
 use oauth2::url;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Error;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use tracing::{debug, error};
 
 use crate::constants::{
@@ -75,6 +76,15 @@ pub enum IpVersionSelection {
     Ipv6Only,
 }
 
+/// Which supplementary groups NSS initgroups publishes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum InitgroupsMode {
+    /// Only groups that resolve to an NSS name.
+    Named,
+    /// Every cached group GID, including ones getgrgid cannot name.
+    Full,
+}
+
 impl From<JoinType> for u32 {
     fn from(val: JoinType) -> Self {
         // Microsoft Entra ID enrollment join types:
@@ -93,6 +103,17 @@ pub fn split_username(username: &str) -> Option<(&str, &str)> {
         return Some((tup[0], tup[1]));
     }
     None
+}
+
+fn read_local_unix_names(passwd_path: &str) -> Option<HashSet<String>> {
+    let contents = fs::read(passwd_path).ok()?;
+    Some(
+        parse_etc_passwd(contents.as_slice())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|user| user.name.to_string())
+            .collect(),
+    )
 }
 
 /// Parse a TTL string into seconds.
@@ -166,7 +187,7 @@ async fn request_federation_provider(
 
     let url = Url::parse_with_params(
         &format!("https://{}/odc/v2.1/federationProvider", odc_provider),
-        &[("domain", domain)],
+        [("domain", domain)],
     )
     .map_err(|e| MsalError::RequestFailed(format!("{:?}", e)))?;
 
@@ -546,6 +567,33 @@ impl HimmelblauConfig {
         }
     }
 
+    /// Resolve a user's configured domain (including a known alias) before
+    /// selecting its authority. OIDC accounts use the configured issuer host,
+    /// regardless of whether their account-name claim contains a domain.
+    /// The server-generated config is already merged into this configuration by `new`.
+    pub fn get_authority_host_for_account(&self, account_id: &str) -> Option<String> {
+        if let Some(issuer) = self.get_oidc_issuer_url() {
+            let issuer = url::Url::parse(&issuer).ok()?;
+            return issuer.host_str().map(str::to_string);
+        }
+        let (_, domain) = split_username(account_id)?;
+        let domain = self
+            .get_primary_domain_from_alias_simple(domain)
+            .unwrap_or_else(|| domain.to_string());
+        Some(self.get_authority_host(&domain))
+    }
+
+    /// Broker environments are endpoint authorities, so preserve an OIDC issuer's
+    /// nondefault port. FIDO RP IDs continue to use the hostname-only accessor.
+    pub fn get_broker_environment_for_account(&self, account_id: &str) -> Option<String> {
+        if let Some(issuer) = self.get_oidc_issuer_url() {
+            let issuer = url::Url::parse(&issuer).ok()?;
+            issuer.host_str()?;
+            return Some(issuer[url::Position::BeforeHost..url::Position::AfterPort].to_string());
+        }
+        self.get_authority_host_for_account(account_id)
+    }
+
     pub fn get_tenant_id(&self, domain: &str) -> Option<String> {
         self.config.get(domain, "tenant_id")
     }
@@ -628,6 +676,12 @@ impl HimmelblauConfig {
         }
     }
 
+    /// Whether user discovery and enrollment auth request the Microsoft Intune
+    /// resource instead of the Microsoft Intune Enrollment resource.
+    pub fn get_use_intune_auth_resource(&self) -> bool {
+        self.get_apply_policy() || self.get_intune_auth_resource()
+    }
+
     pub fn write(&self) -> Result<(), Error> {
         self.config.write(self.filename.clone())
     }
@@ -681,6 +735,21 @@ impl HimmelblauConfig {
             }
         }
         domains
+    }
+
+    pub fn get_configured_entra_domains(&self) -> Vec<String> {
+        // The array returned by get_configured_domains() might include the
+        // "oidc" section, or an empty entry from a blank `domain =` option.
+        self.get_configured_domains()
+            .into_iter()
+            .filter(|x| !x.is_empty() && x != "oidc")
+            .collect()
+    }
+
+    /// Himmelblau supports a single Entra ID domain. If several are
+    /// configured the first one is used.
+    pub fn get_configured_entra_domain(&self) -> Option<String> {
+        self.get_configured_entra_domains().into_iter().next()
     }
 
     pub fn get_config_file(&self) -> String {
@@ -751,7 +820,7 @@ impl HimmelblauConfig {
             let domain_aliases = match self.config.get(domain, "domain_aliases") {
                 Some(aliases) => aliases
                     .split(",")
-                    .map(|s| s.to_string().to_lowercase())
+                    .map(|s| s.trim().to_lowercase())
                     .collect(),
                 None => vec![],
             };
@@ -853,52 +922,130 @@ impl HimmelblauConfig {
         None
     }
 
+    fn is_local_unix_name(account_id: &str, passwd_path: &str) -> bool {
+        Self::local_unix_names(passwd_path).is_some_and(|names| names.contains(account_id))
+    }
+
+    /// Local account names from `passwd_path`.
+    ///
+    /// `/etc/passwd` is cached for the process and refreshed when its mtime or
+    /// length changes, so a later local account still wins without parsing the
+    /// file on every UPN. Other paths are read every call so tests that rewrite
+    /// a temporary passwd file observe the new contents immediately.
+    /// `None` means the file could not be read; callers must not treat that as
+    /// an empty local namespace.
+    fn local_unix_names(passwd_path: &str) -> Option<HashSet<String>> {
+        if passwd_path != "/etc/passwd" {
+            return read_local_unix_names(passwd_path);
+        }
+
+        struct Stamp {
+            modified: Option<SystemTime>,
+            len: u64,
+            names: Option<HashSet<String>>,
+        }
+        static CACHE: OnceLock<Mutex<Option<Stamp>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        let meta = fs::metadata(passwd_path).ok();
+        let modified = meta.as_ref().and_then(|meta| meta.modified().ok());
+        let len = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if meta.is_some() && cached.modified == modified && cached.len == len {
+                return cached.names.clone();
+            }
+        }
+        let names = read_local_unix_names(passwd_path);
+        *guard = Some(Stamp {
+            modified,
+            len,
+            names: names.clone(),
+        });
+        names
+    }
+
     /// Convert a login name to a UPN, or `None` if it cannot be a directory user
-    /// (empty, or a known local-only name). Callers treat `None` as user-unknown
-    /// and must not look it up against Entra. See himmelblau-idm/himmelblau#1392.
+    /// (empty, a known local-only name, or an ambiguous learned mapped name).
+    /// Callers treat `None` as user-unknown and must not look it up against Entra.
+    /// See himmelblau-idm/himmelblau#1392.
     pub fn map_name_to_upn(&self, account_id: &str) -> Option<String> {
         self.map_name_to_upn_impl(account_id, "/etc/passwd")
     }
 
-    /// Inner impl with an injectable passwd path for hermetic unit tests.
+    /// Learning has the same activation rules for reads and writes.
+    pub fn learned_name_mapping_enabled(&self) -> bool {
+        self.get_cn_name_mapping()
+            && self.get_learned_name_mapping()
+            && self.get_name_mapping_script().is_none()
+            && self.get_oidc_issuer_url().is_none()
+    }
+
+    fn is_reserved_unix_name(name: &str) -> bool {
+        NSS_IGNORE_EXACT.contains(&name)
+            || NSS_IGNORE_PREFIX
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    }
+
+    /// Inner impl with an injectable passwd path for existing hermetic unit tests.
     fn map_name_to_upn_impl(&self, account_id: &str, passwd_path: &str) -> Option<String> {
+        // Exclude routine NSS probes and explicit UPNs before opening SQLite.
+        if account_id.trim().is_empty() {
+            return None;
+        }
+        if Self::is_local_unix_name(account_id, passwd_path) {
+            return Some(account_id.to_string());
+        }
+        if Self::is_reserved_unix_name(account_id) {
+            return None;
+        }
+        if account_id.contains('@') {
+            return Some(account_id.to_string());
+        }
+        if self.learned_name_mapping_enabled() {
+            let alias_key = account_id.to_lowercase();
+            if Self::is_local_unix_name(&alias_key, passwd_path)
+                || Self::is_reserved_unix_name(&alias_key)
+            {
+                return None;
+            }
+        }
+        let name_cache = if passwd_path == "/etc/passwd" && self.learned_name_mapping_enabled() {
+            MappedNameCache::new(MAPPED_NAME_CACHE, &Mode::ReadOnly).ok()
+        } else {
+            None
+        };
+        self.map_name_to_upn_with_cache_impl(account_id, passwd_path, name_cache.as_ref())
+    }
+
+    fn map_name_to_upn_with_cache_impl(
+        &self,
+        account_id: &str,
+        passwd_path: &str,
+        name_cache: Option<&MappedNameCache>,
+    ) -> Option<String> {
         let name_mapping_script = self.get_name_mapping_script();
         let cn_name_mapping = self.get_cn_name_mapping();
-        let domains = self.get_configured_domains();
+        let learned_name_mapping = self.learned_name_mapping_enabled();
+        let domain = self.get_configured_entra_domain();
 
         if account_id.trim().is_empty() {
             return None;
         }
 
-        // Make sure this account_id isn't a local user
-        let mut contents = vec![];
-        if let Ok(mut file) = File::open(passwd_path) {
-            let _ = file.read_to_end(&mut contents);
-        }
-        let local_users = parse_etc_passwd(contents.as_slice()).unwrap_or_default();
-        if local_users
-            .into_iter()
-            .map(|u| u.name.to_string())
-            .collect::<Vec<String>>()
-            .contains(&account_id.to_string())
-        {
+        // Local Unix users always win. Never shadow or remap them.
+        if Self::is_local_unix_name(account_id, passwd_path) {
             return Some(account_id.to_string());
         }
 
         // Local-only names probed by systemd/GDM at boot; never directory users.
-        if NSS_IGNORE_EXACT.contains(&account_id)
-            || NSS_IGNORE_PREFIX
-                .iter()
-                .any(|prefix| account_id.starts_with(prefix))
-        {
+        if Self::is_reserved_unix_name(account_id) {
             return None;
         }
 
-        // Empty script output signals "not a directory user" -> None.
         if !account_id.contains('@') {
+            // Keep name_mapping_script authoritative whenever configured.
             if let Some(name_mapping_script) = &name_mapping_script {
-                let name_cache = MappedNameCache::new(MAPPED_NAME_CACHE, &Mode::ReadWrite).ok();
-
                 let output = Command::new(name_mapping_script).arg(account_id).output();
 
                 match output {
@@ -908,8 +1055,14 @@ impl HimmelblauConfig {
                             if upn.is_empty() {
                                 return None;
                             }
-                            if let Some(name_cache) = &name_cache {
-                                // Failing to insert a name map is not a critical failure.
+                            // Open a writable script cache only after a successful script.
+                            let script_cache =
+                                if name_cache.is_none() && passwd_path == "/etc/passwd" {
+                                    MappedNameCache::new(MAPPED_NAME_CACHE, &Mode::ReadWrite).ok()
+                                } else {
+                                    None
+                                };
+                            if let Some(name_cache) = name_cache.or(script_cache.as_ref()) {
                                 if let Err(e) = name_cache.insert_mapping(&upn, account_id) {
                                     error!(
                                         "Failed to cache name mapping for {} as {}: {}",
@@ -936,43 +1089,165 @@ impl HimmelblauConfig {
                         );
                     }
                 }
+            } else if learned_name_mapping {
+                let alias_key = account_id.to_lowercase();
+                // Preserve exact local identities above, but do not let a normalized
+                // cloud alias claim a different local or reserved Unix identity.
+                if Self::is_local_unix_name(&alias_key, passwd_path)
+                    || Self::is_reserved_unix_name(&alias_key)
+                {
+                    return None;
+                }
+                if let Some(name_cache) = name_cache {
+                    return name_cache.get_upn_from_learned_name(&alias_key);
+                } else {
+                    return None;
+                }
             }
         }
-        if cn_name_mapping && !account_id.contains('@') && !domains.is_empty() {
-            return Some(format!("{}@{}", account_id, domains[0]));
+        if cn_name_mapping && !learned_name_mapping && !account_id.contains('@') {
+            if let Some(domain) = domain {
+                return Some(format!("{}@{}", account_id, domain));
+            }
         }
         Some(account_id.to_string())
     }
 
-    /// This function maps a UPN to a mapped name. If a mapping script is
-    /// configured, it will use the mapping cache to obtain the mapped name.
-    /// If a mapping script is not configured, but upn to cn mapping is
-    /// enabled, it will map the upn to the cn. Otherwise it will return the
-    /// name unchanged.
+    /// Learn the local part of an explicitly supplied UPN after authentication
+    /// succeeds in the Entra provider.
+    pub fn learn_authenticated_short_name(
+        &self,
+        supplied_name: &str,
+        authenticated_upn: &str,
+    ) -> Result<bool, String> {
+        if !self.learned_name_mapping_enabled() {
+            return Ok(false);
+        }
+        let name_cache = MappedNameCache::new(MAPPED_NAME_CACHE, &Mode::ReadWrite)
+            .map_err(|error| format!("Failed opening mapped-name cache: {error}"))?;
+        self.learn_authenticated_short_name_with_cache_impl(
+            supplied_name,
+            authenticated_upn,
+            "/etc/passwd",
+            &name_cache,
+        )
+        .map_err(|error| format!("Failed learning mapped name: {error}"))
+    }
+
+    fn learn_authenticated_short_name_with_cache_impl(
+        &self,
+        supplied_name: &str,
+        authenticated_upn: &str,
+        passwd_path: &str,
+        name_cache: &MappedNameCache,
+    ) -> rusqlite::Result<bool> {
+        if !self.learned_name_mapping_enabled()
+            || split_username(supplied_name).is_none()
+            || !supplied_name.eq_ignore_ascii_case(authenticated_upn)
+        {
+            return Ok(false);
+        }
+
+        let authenticated_upn = authenticated_upn.to_lowercase();
+        let Some((short_name, domain)) = split_username(&authenticated_upn) else {
+            return Ok(false);
+        };
+        // Alternate UPN suffixes are learnable only when they are the configured
+        // domain or one of its domain_aliases. Do not learn arbitrary domains.
+        if self.get_primary_domain_from_alias_simple(domain).is_none() {
+            return Ok(false);
+        }
+        if Self::local_unix_names(passwd_path).is_none()
+            || short_name.is_empty()
+            || Self::is_reserved_unix_name(short_name)
+            || Self::is_local_unix_name(short_name, passwd_path)
+        {
+            return Ok(false);
+        }
+
+        name_cache.insert_learned_mapping(&authenticated_upn, short_name)
+    }
+
+    pub fn forget_learned_short_name(&self, upn: &str) -> Result<bool, String> {
+        let name_cache = MappedNameCache::new(MAPPED_NAME_CACHE, &Mode::ReadWrite)
+            .map_err(|error| format!("Failed opening mapped-name cache: {error}"))?;
+        name_cache
+            .delete_learned_mapping(upn)
+            .map_err(|error| format!("Failed removing learned name: {error}"))
+    }
+
+    pub fn forget_all_learned_short_names(&self) -> Result<usize, String> {
+        let name_cache = MappedNameCache::new(MAPPED_NAME_CACHE, &Mode::ReadWrite)
+            .map_err(|error| format!("Failed opening mapped-name cache: {error}"))?;
+        name_cache
+            .delete_all_learned_mappings()
+            .map_err(|error| format!("Failed removing learned names: {error}"))
+    }
+
+    /// Map a UPN to its Unix-facing name. Script mappings retain their existing
+    /// behavior; learned mappings require an explicit opt-in.
     pub fn map_upn_to_name(&self, upn: &str) -> String {
-        if let Some((name, domain)) = split_username(upn) {
-            let primary = self
-                .get_configured_domains()
-                .first()
-                .map(|e| e.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let res;
-            if self.get_name_mapping_script().is_some() {
-                if let Ok(name_mapping_cache) =
-                    MappedNameCache::new(MAPPED_NAME_CACHE, &Mode::ReadOnly)
-                {
-                    res = name_mapping_cache.get_mapped_name(upn);
-                } else {
-                    res = upn.to_string();
-                }
-            // Only perform cn name mapping for the primary domain
-            } else if self.get_cn_name_mapping() && primary == domain.to_lowercase() {
-                res = name.to_string();
+        let name_cache =
+            if self.get_name_mapping_script().is_some() || self.learned_name_mapping_enabled() {
+                MappedNameCache::new(MAPPED_NAME_CACHE, &Mode::ReadOnly).ok()
             } else {
-                res = upn.to_string();
+                None
+            };
+        self.map_upn_to_name_with_cache_impl(upn, name_cache.as_ref())
+    }
+
+    fn map_upn_to_name_with_cache_impl(
+        &self,
+        upn: &str,
+        name_cache: Option<&MappedNameCache>,
+    ) -> String {
+        self.map_upn_to_name_with_passwd_impl(upn, name_cache, "/etc/passwd")
+    }
+
+    fn map_upn_to_name_with_passwd_impl(
+        &self,
+        upn: &str,
+        name_cache: Option<&MappedNameCache>,
+        passwd_path: &str,
+    ) -> String {
+        if let Some((name, domain)) = split_username(upn) {
+            let name_mapping_script = self.get_name_mapping_script();
+            let cn_name_mapping = self.get_cn_name_mapping();
+            let learned_name_mapping = self.learned_name_mapping_enabled();
+
+            if name_mapping_script.is_some() {
+                return name_cache
+                    .map(|cache| cache.get_mapped_name(upn))
+                    .unwrap_or_else(|| upn.to_string());
             }
-            res
+
+            if learned_name_mapping {
+                let normalized_upn = upn.to_lowercase();
+                if let Some(name_cache) = name_cache {
+                    if let Some(mapped_name) = name_cache.get_learned_mapped_name(&normalized_upn) {
+                        // One passwd load per name, not a second parse inside
+                        // is_local_unix_name. Unreadable passwd fails closed.
+                        if Self::local_unix_names(passwd_path).is_some_and(|names| {
+                            !Self::is_reserved_unix_name(&mapped_name)
+                                && !names.contains(&mapped_name)
+                        }) {
+                            return mapped_name;
+                        }
+                        return upn.to_string();
+                    }
+                }
+            }
+
+            let primary = self
+                .get_configured_entra_domain()
+                .unwrap_or_default()
+                .to_lowercase();
+
+            if cn_name_mapping && !learned_name_mapping && primary == domain.to_lowercase() {
+                name.to_string()
+            } else {
+                upn.to_string()
+            }
         } else {
             // This isn't a upn, just return the input unchanged
             upn.to_string()
@@ -1054,6 +1329,12 @@ mod tests {
         let file_path = format!("/tmp/himmelblau_test_passwd_{}", uuid::Uuid::new_v4());
         fs::write(&file_path, contents).expect("Failed to write temporary passwd file");
         file_path
+    }
+
+    fn create_temp_name_cache() -> (String, MappedNameCache) {
+        let path = format!("/tmp/himmelblau_test_mapping_{}.db", uuid::Uuid::new_v4());
+        let cache = MappedNameCache::new_for_test(&path).expect("Failed to create mapping cache");
+        (path, cache)
     }
 
     // Helper function to create an empty config (to test defaults without system config interference)
@@ -1363,10 +1644,38 @@ mod tests {
 
         let config_empty = create_empty_config();
         assert_eq!(config_empty.get_ip_version(), IpVersionSelection::Both);
+        assert_eq!(config_empty.get_initgroups_mode(), InitgroupsMode::Named);
         assert_eq!(
             config_empty.get_ip_versions(),
             vec![IpVersion::V4, IpVersion::V6]
         );
+    }
+
+    #[test]
+    fn test_get_initgroups_mode() {
+        let named = r#"
+        [global]
+        initgroups_mode = named
+        "#;
+        let temp_file = create_temp_config(named);
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(config.get_initgroups_mode(), InitgroupsMode::Named);
+
+        let full = r#"
+        [global]
+        initgroups_mode = full
+        "#;
+        let temp_file = create_temp_config(full);
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(config.get_initgroups_mode(), InitgroupsMode::Full);
+
+        let invalid = r#"
+        [global]
+        initgroups_mode = debug
+        "#;
+        let temp_file = create_temp_config(invalid);
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(config.get_initgroups_mode(), InitgroupsMode::Named);
     }
 
     #[test]
@@ -1399,6 +1708,35 @@ mod tests {
         assert_eq!(config.get_apply_policy(), true);
         let config_empty = create_empty_config();
         assert_eq!(config_empty.get_apply_policy(), false);
+    }
+
+    #[test]
+    fn test_get_intune_auth_resource() {
+        let config_data = r#"
+        [global]
+        intune_auth_resource = true
+        "#;
+
+        let temp_file = create_temp_config(config_data);
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+
+        assert_eq!(config.get_intune_auth_resource(), true);
+        assert_eq!(config.get_apply_policy(), false);
+        assert_eq!(config.get_use_intune_auth_resource(), true);
+        let config_empty = create_empty_config();
+        assert_eq!(config_empty.get_intune_auth_resource(), false);
+        assert_eq!(config_empty.get_use_intune_auth_resource(), false);
+
+        let apply_policy_data = r#"
+        [global]
+        apply_policy = true
+        "#;
+
+        let apply_policy_file = create_temp_config(apply_policy_data);
+        let apply_policy = HimmelblauConfig::new(Some(&apply_policy_file)).unwrap();
+
+        assert_eq!(apply_policy.get_intune_auth_resource(), false);
+        assert_eq!(apply_policy.get_use_intune_auth_resource(), true);
     }
 
     #[test]
@@ -1646,6 +1984,68 @@ mod tests {
     }
 
     #[test]
+    fn test_get_configured_entra_domain() {
+        // The first entry of `domains` is used
+        let temp_file = create_temp_config(
+            r#"
+        [global]
+        domains = example.com,test.com
+
+        [test.com]
+        [example.com]
+        "#,
+        );
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(
+            config.get_configured_entra_domain(),
+            Some("example.com".to_string())
+        );
+
+        // The oidc section is never an Entra domain
+        let temp_file = create_temp_config(
+            r#"
+        [global]
+        oidc_issuer_url = https://issuer.example.com
+
+        [oidc]
+        "#,
+        );
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(config.get_configured_entra_domain(), None);
+
+        // A blank domain option is not a domain
+        let temp_file = create_temp_config(
+            r#"
+        [global]
+        domain =
+        oidc_issuer_url = https://issuer.example.com
+
+        [oidc]
+        "#,
+        );
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(config.get_configured_entra_domain(), None);
+
+        // Additional domains are listed, but only the first is used
+        let temp_file = create_temp_config(
+            r#"
+        [global]
+        domains = example.com,test.com
+        "#,
+        );
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(
+            config.get_configured_entra_domains(),
+            vec!["example.com", "test.com"]
+        );
+
+        // No configuration at all
+        let temp_file = create_temp_config("[global]\n");
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(config.get_configured_entra_domain(), None);
+    }
+
+    #[test]
     fn test_get_enable_hello() {
         let config_data = r#"
         [global]
@@ -1744,24 +2144,106 @@ mod tests {
     }
 
     #[test]
-    fn test_get_authority_host() {
+    fn test_get_learned_name_mapping() {
         let config_data = r#"
-        [example.com]
-        authority_host = https://login.suse.com
+        [global]
+        learned_name_mapping = true
         "#;
 
         let temp_file = create_temp_config(config_data);
         let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
 
-        assert_eq!(
-            config.get_authority_host("example.com"),
-            "https://login.suse.com"
-        );
+        assert!(config.get_learned_name_mapping());
+        assert!(!create_empty_config().get_learned_name_mapping());
+    }
+
+    #[test]
+    fn test_get_authority_host() {
+        let config_data = r#"
+        [example.com]
+        authority_host = login.suse.com
+        "#;
+
+        let temp_file = create_temp_config(config_data);
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+
+        assert_eq!(config.get_authority_host("example.com"), "login.suse.com");
         let config_empty = create_empty_config();
         assert_eq!(
             config_empty.get_authority_host("example.com"),
             DEFAULT_AUTHORITY_HOST
         );
+    }
+
+    #[test]
+    fn test_get_authority_host_for_account_resolves_aliases() {
+        let temp_file = create_temp_config(
+            "[global]\ndomains = example.com\n[example.com]\nauthority_host = login.microsoftonline.us\ndomain_aliases = first.example.com, ALIAS.example.com  , third.example.com\n",
+        );
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(
+            config.get_authority_host_for_account("alice@alias.example.com"),
+            Some("login.microsoftonline.us".to_string())
+        );
+        assert_eq!(config.get_authority_host_for_account("alice"), None);
+    }
+
+    #[test]
+    fn test_get_authority_host_for_oidc_accounts_uses_issuer() {
+        let temp_file = create_temp_config(
+            "[global]\noidc_issuer_url = https://id.example.org/realms/example/.well-known/openid-configuration\n",
+        );
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        for account in ["alice", "alice@unrelated.example.com"] {
+            assert_eq!(
+                config.get_authority_host_for_account(account),
+                Some("id.example.org".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn test_broker_environment_preserves_oidc_ports() {
+        for (issuer, environment, host) in [
+            (
+                "https://id.example.org:8443/realm",
+                "id.example.org:8443",
+                "id.example.org",
+            ),
+            (
+                "https://id.example.org/realm",
+                "id.example.org",
+                "id.example.org",
+            ),
+            ("https://[::1]:8443/realm", "[::1]:8443", "[::1]"),
+        ] {
+            let contents = format!("[global]\noidc_issuer_url = {issuer}\n");
+            let temp_file = create_temp_config(&contents);
+            let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+            for account in ["alice", "alice@other.example"] {
+                assert_eq!(
+                    config.get_broker_environment_for_account(account),
+                    Some(environment.to_string())
+                );
+                assert_eq!(
+                    config.get_authority_host_for_account(account),
+                    Some(host.to_string())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_broker_environment_preserves_entra_alias_authority() {
+        let temp_file = create_temp_config(
+            "[global]\ndomains = example.com\n[example.com]\nauthority_host = login.microsoftonline.us\ndomain_aliases = alias.example.com\n",
+        );
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(
+            config.get_broker_environment_for_account("alice@alias.example.com"),
+            Some("login.microsoftonline.us".to_string())
+        );
+        assert_eq!(config.get_broker_environment_for_account("alice"), None);
     }
 
     #[test]
@@ -1780,6 +2262,24 @@ mod tests {
         );
         let config_empty = create_empty_config();
         assert_eq!(config_empty.get_graph_url("example.com"), None);
+    }
+
+    #[test]
+    fn test_get_oidc_device_authorization_endpoint() {
+        let config_data = r#"
+        [global]
+        oidc_device_authorization_endpoint = https://idp.example.com/device/code
+        "#;
+
+        let temp_file = create_temp_config(config_data);
+        let config = HimmelblauConfig::new(Some(&temp_file)).unwrap();
+        assert_eq!(
+            config.get_oidc_device_authorization_endpoint(),
+            Some("https://idp.example.com/device/code".to_string())
+        );
+
+        let config_empty = create_empty_config();
+        assert_eq!(config_empty.get_oidc_device_authorization_endpoint(), None);
     }
 
     #[test]
@@ -2090,6 +2590,487 @@ mod tests {
             config.map_name_to_upn_impl("user", &passwd),
             Some("user".to_string())
         );
+    }
+
+    #[test]
+    fn test_inactive_learning_preserves_normal_fallbacks() {
+        for data in [
+            "[global]\ncn_name_mapping=false\nlearned_name_mapping=true\ndomains=example.com\n",
+            "[global]\ncn_name_mapping=true\nlearned_name_mapping=true\ndomains=example.com\noidc_issuer_url=https://issuer.example\n",
+            "[global]\ncn_name_mapping=true\nlearned_name_mapping=true\ndomains=example.com\nname_mapping_script=/does/not/exist\n",
+        ] {
+            let config = HimmelblauConfig::new(Some(&create_temp_config(data))).unwrap();
+            assert!(!config.learned_name_mapping_enabled());
+            let passwd = create_temp_passwd(PASSWD_MINIMAL);
+            let expected = if config.get_cn_name_mapping() { "alice@example.com" } else { "alice" };
+            assert_eq!(config.map_name_to_upn_impl("alice", &passwd), Some(expected.to_string()));
+            let reverse = if config.get_name_mapping_script().is_some() || !config.get_cn_name_mapping() {
+                "alice@example.com"
+            } else { "alice" };
+            assert_eq!(config.map_upn_to_name_with_cache_impl("alice@example.com", None), reverse);
+        }
+    }
+
+    #[test]
+    fn test_inactive_learning_does_not_use_existing_aliases() {
+        let (cache_path, cache) = create_temp_name_cache();
+        cache
+            .insert_learned_mapping("alice@alternate.example", "alice")
+            .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        for setting in [
+            "cn_name_mapping=false",
+            "oidc_issuer_url=https://issuer.example",
+            "name_mapping_script=/does/not/exist",
+        ] {
+            let config = HimmelblauConfig::new(Some(&create_temp_config(&format!(
+                "[global]\ncn_name_mapping=true\nlearned_name_mapping=true\ndomains=primary.example\n{setting}\n"
+            )))).unwrap();
+            assert!(!config.learned_name_mapping_enabled());
+            assert_ne!(
+                config.map_name_to_upn_with_cache_impl("alice", &passwd, Some(&cache)),
+                Some("alice@alternate.example".to_string())
+            );
+            assert_eq!(
+                config.map_upn_to_name_with_passwd_impl(
+                    "alice@alternate.example",
+                    Some(&cache),
+                    &passwd
+                ),
+                "alice@alternate.example"
+            );
+        }
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+        let _ = fs::remove_file(passwd);
+    }
+
+    #[test]
+    fn test_learned_mapping_respects_reserved_names_and_later_local_ownership() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            "[global]\ncn_name_mapping=true\nlearned_name_mapping=true\ndomains=example.com\n",
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        let (cache_path, cache) = create_temp_name_cache();
+        for name in ["gdm", "pam_unix_non_existent_probe"] {
+            let upn = format!("{name}@example.com");
+            assert!(!config
+                .learn_authenticated_short_name_with_cache_impl(&upn, &upn, &passwd, &cache)
+                .unwrap());
+            assert_eq!(cache.get_learned_mapped_name(&upn), None);
+        }
+        assert!(config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@example.com",
+                "alice@example.com",
+                &passwd,
+                &cache,
+            )
+            .unwrap());
+        assert_eq!(
+            config.map_upn_to_name_with_passwd_impl("alice@example.com", Some(&cache), &passwd),
+            "alice"
+        );
+        fs::write(
+            &passwd,
+            format!("{PASSWD_MINIMAL}alice:x:1000:1000::/home/alice:/bin/sh\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("alice", &passwd, Some(&cache)),
+            Some("alice".to_string())
+        );
+        assert_eq!(
+            config.map_upn_to_name_with_passwd_impl("alice@example.com", Some(&cache), &passwd),
+            "alice@example.com"
+        );
+        for name in ["Alice", "ALICE", "GDM", "PAM_UNIX_NON_EXISTENT_PROBE"] {
+            assert_eq!(
+                config.map_name_to_upn_with_cache_impl(name, &passwd, Some(&cache)),
+                None
+            );
+            assert_eq!(config.map_name_to_upn_impl(name, &passwd), None);
+        }
+        for upn in ["alice@example.com", "Alice@Example.COM"] {
+            assert_eq!(
+                config.map_name_to_upn_with_cache_impl(upn, &passwd, Some(&cache)),
+                Some(upn.to_string())
+            );
+            assert_eq!(
+                config.map_name_to_upn_impl(upn, &passwd),
+                Some(upn.to_string())
+            );
+        }
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+        let _ = fs::remove_file(passwd);
+    }
+
+    #[test]
+    fn test_learned_short_name_round_trip_after_successful_upn_auth() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = true
+        learned_name_mapping = true
+        domains = primary.example
+        [primary.example]
+        domain_aliases = company.com
+        "#,
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        let (cache_path, cache) = create_temp_name_cache();
+
+        config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@company.com",
+                "alice@company.com",
+                &passwd,
+                &cache,
+            )
+            .unwrap();
+
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("alice", &passwd, Some(&cache)),
+            Some("alice@company.com".to_string())
+        );
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("alice@company.com", &passwd, Some(&cache)),
+            Some("alice@company.com".to_string())
+        );
+        assert_eq!(
+            config.map_upn_to_name_with_cache_impl("alice@company.com", Some(&cache)),
+            "alice"
+        );
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+    }
+
+    #[test]
+    fn test_mixed_case_full_upn_learns_canonical_alias() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = true
+        learned_name_mapping = true
+        domains = primary.example
+        [primary.example]
+        domain_aliases = company.com
+        "#,
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        let (cache_path, cache) = create_temp_name_cache();
+
+        config
+            .learn_authenticated_short_name_with_cache_impl(
+                "Alice@Company.COM",
+                "Alice@Company.COM",
+                &passwd,
+                &cache,
+            )
+            .unwrap();
+
+        assert_eq!(
+            cache.get_upn_from_learned_name("alice"),
+            Some("alice@company.com".to_string())
+        );
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("alice", &passwd, Some(&cache)),
+            Some("alice@company.com".to_string())
+        );
+        for name in ["Alice", "ALICE"] {
+            assert_eq!(
+                config.map_name_to_upn_with_cache_impl(name, &passwd, Some(&cache)),
+                Some("alice@company.com".to_string())
+            );
+        }
+        assert_eq!(
+            config.map_upn_to_name_with_cache_impl("ALICE@COMPANY.COM", Some(&cache)),
+            "alice"
+        );
+
+        fs::write(
+            &passwd,
+            format!("{PASSWD_MINIMAL}Alice:x:1000:1000::/home/Alice:/bin/sh\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("Alice", &passwd, Some(&cache)),
+            Some("Alice".to_string())
+        );
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+        let _ = fs::remove_file(passwd);
+    }
+
+    #[test]
+    fn test_name_mapping_script_is_not_bypassed_by_learned_mapping() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = true
+        learned_name_mapping = true
+        name_mapping_script = ../../scripts/test_script_echo.sh
+        domains = primary.example
+        "#,
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        let (cache_path, cache) = create_temp_name_cache();
+        config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@company.com",
+                "alice@company.com",
+                &passwd,
+                &cache,
+            )
+            .unwrap();
+        assert_eq!(cache.get_upn_from_learned_name("alice"), None);
+        cache.insert_mapping("alice@company.com", "alice").unwrap();
+        assert_eq!(cache.get_learned_mapped_name("alice@company.com"), None);
+
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("alice", &passwd, Some(&cache)),
+            Some("alice".to_string())
+        );
+        assert_eq!(
+            config.map_upn_to_name_with_cache_impl("alice@company.com", Some(&cache)),
+            "alice"
+        );
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+    }
+
+    #[test]
+    fn test_colliding_learned_names_preserve_first_mapping() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = true
+        learned_name_mapping = true
+        domains = primary.example
+        [primary.example]
+        domain_aliases = company.com, other.example
+        "#,
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        let (cache_path, cache) = create_temp_name_cache();
+
+        for upn in ["alice@company.com", "alice@other.example"] {
+            config
+                .learn_authenticated_short_name_with_cache_impl(upn, upn, &passwd, &cache)
+                .unwrap();
+        }
+
+        assert_eq!(
+            cache.get_upn_from_learned_name("alice"),
+            Some("alice@company.com".to_string())
+        );
+        assert_eq!(cache.get_learned_mapped_name("alice@other.example"), None);
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("alice", &passwd, Some(&cache)),
+            Some("alice@company.com".to_string())
+        );
+        assert_eq!(
+            config.map_upn_to_name_with_cache_impl("alice@company.com", Some(&cache)),
+            "alice"
+        );
+        assert_eq!(
+            config.map_upn_to_name_with_cache_impl("alice@other.example", Some(&cache)),
+            "alice@other.example"
+        );
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+    }
+
+    #[test]
+    fn test_learning_rejects_domains_outside_the_configured_list() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = true
+        learned_name_mapping = true
+        domains = example.com
+        [example.com]
+        domain_aliases = alias.example
+        "#,
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        let (cache_path, cache) = create_temp_name_cache();
+
+        assert!(!config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@evil.test",
+                "alice@evil.test",
+                &passwd,
+                &cache,
+            )
+            .unwrap());
+        assert_eq!(cache.get_upn_from_learned_name("alice"), None);
+
+        assert!(config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@alias.example",
+                "alice@alias.example",
+                &passwd,
+                &cache,
+            )
+            .unwrap());
+        assert_eq!(
+            cache.get_upn_from_learned_name("alice"),
+            Some("alice@alias.example".to_string())
+        );
+        assert!(cache.delete_learned_mapping("alice@alias.example").unwrap());
+        assert_eq!(cache.get_upn_from_learned_name("alice"), None);
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+        let _ = fs::remove_file(passwd);
+    }
+
+    #[test]
+    fn test_learned_names_do_not_use_primary_domain_fallback() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = true
+        learned_name_mapping = true
+        domains = primary.example,secondary.example
+        "#,
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        let (cache_path, cache) = create_temp_name_cache();
+
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("alice", &passwd, Some(&cache)),
+            None
+        );
+        assert_eq!(
+            config.map_upn_to_name_with_cache_impl("alice@primary.example", Some(&cache)),
+            "alice@primary.example"
+        );
+
+        config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@secondary.example",
+                "alice@secondary.example",
+                &passwd,
+                &cache,
+            )
+            .unwrap();
+
+        assert_eq!(
+            config.map_name_to_upn_with_cache_impl("alice", &passwd, Some(&cache)),
+            Some("alice@secondary.example".to_string())
+        );
+        assert_eq!(
+            config.map_upn_to_name_with_cache_impl("alice@primary.example", Some(&cache)),
+            "alice@primary.example"
+        );
+        assert_eq!(
+            config.map_upn_to_name_with_cache_impl("alice@secondary.example", Some(&cache)),
+            "alice"
+        );
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+    }
+
+    #[test]
+    fn test_local_unix_user_prevents_learning_short_alias() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = true
+        learned_name_mapping = true
+        domains = company.com
+        "#,
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(&format!(
+            "{}alice:x:1000:1000::/home/alice:/bin/bash\n",
+            PASSWD_MINIMAL
+        ));
+        let (cache_path, cache) = create_temp_name_cache();
+
+        config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@company.com",
+                "alice@company.com",
+                &passwd,
+                &cache,
+            )
+            .unwrap();
+
+        assert_eq!(cache.get_upn_from_learned_name("alice"), None);
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+    }
+
+    #[test]
+    fn test_learning_requires_cn_name_mapping_and_is_disabled_for_oidc() {
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = true
+        learned_name_mapping = true
+        domains = company.com
+        oidc_issuer_url = https://issuer.example
+        "#,
+        )))
+        .unwrap();
+        let passwd = create_temp_passwd(PASSWD_MINIMAL);
+        let (cache_path, cache) = create_temp_name_cache();
+
+        config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@company.com",
+                "alice@company.com",
+                &passwd,
+                &cache,
+            )
+            .unwrap();
+
+        assert_eq!(cache.get_upn_from_learned_name("alice"), None);
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
+
+        let config = HimmelblauConfig::new(Some(&create_temp_config(
+            r#"
+        [global]
+        cn_name_mapping = false
+        learned_name_mapping = true
+        domains = company.com
+        "#,
+        )))
+        .unwrap();
+        let (cache_path, cache) = create_temp_name_cache();
+
+        config
+            .learn_authenticated_short_name_with_cache_impl(
+                "alice@company.com",
+                "alice@company.com",
+                &passwd,
+                &cache,
+            )
+            .unwrap();
+
+        assert_eq!(cache.get_upn_from_learned_name("alice"), None);
+
+        drop(cache);
+        let _ = fs::remove_file(cache_path);
     }
 
     #[test]

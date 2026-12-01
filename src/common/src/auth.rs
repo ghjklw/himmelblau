@@ -70,6 +70,10 @@ macro_rules! auth_handle_mfa_resp {
 
 pub trait MessagePrinter: Send + Sync {
     fn print_text(&self, msg: &str);
+    /// Show authentication secrets without recording their contents in logs.
+    fn print_sensitive(&self, msg: &str) {
+        self.print_text(msg);
+    }
     fn print_error(&self, msg: &str);
     fn prompt_echo_on(&self, prompt: &str) -> Option<String>;
     fn prompt_echo_off(&self, prompt: &str) -> Option<String>;
@@ -106,7 +110,7 @@ impl MessagePrinter for SimpleMessagePrinter {
 }
 
 #[allow(clippy::expect_used)]
-async fn fido_status_check(
+pub(crate) fn fido_status_check(
     msg_printer: Arc<dyn MessagePrinter>,
     presence_prompt: String,
 ) -> Sender<StatusUpdate> {
@@ -204,11 +208,34 @@ async fn fido_status_check(
     status_tx
 }
 
+/// The commercial cloud uses a WebAuthn RP ID distinct from its authority.
+/// Other clouds use their configured authority host for the RP ID.
+#[derive(Debug, PartialEq, Eq)]
+struct FidoRelyingParty {
+    id: String,
+    origin: String,
+}
+
+fn fido_relying_party(authority_host: &str) -> FidoRelyingParty {
+    let id = if authority_host.eq_ignore_ascii_case("login.microsoftonline.com") {
+        "login.microsoft.com"
+    } else {
+        authority_host
+    };
+    // RP IDs are hashed as bytes, unlike case-insensitive DNS hostnames.
+    let id = id.to_ascii_lowercase();
+    FidoRelyingParty {
+        origin: format!("https://{id}"),
+        id,
+    }
+}
+
 #[allow(clippy::unwrap_used)]
 pub fn fido_auth(
     msg_printer: Arc<dyn MessagePrinter>,
     fido_challenge: String,
     fido_allow_list: Vec<String>,
+    authority_host: &str,
     timeout_ms: u64,
     prompt: &str,
     presence_prompt: &str,
@@ -217,6 +244,7 @@ pub fn fido_auth(
         msg_printer,
         fido_challenge,
         fido_allow_list,
+        authority_host,
         timeout_ms,
         prompt,
         presence_prompt,
@@ -228,11 +256,13 @@ fn fido_auth_inner(
     msg_printer: Arc<dyn MessagePrinter>,
     fido_challenge: String,
     fido_allow_list: Vec<String>,
+    authority_host: &str,
     timeout_ms: u64,
     prompt: &str,
     presence_prompt: &str,
     qr_suffix: Option<&str>,
 ) -> Result<String, PamResultCode> {
+    let rp = fido_relying_party(authority_host);
     // Send FIDO_INSERT prompt, optionally with QR data appended to avoid
     // multiple PAM conversation round-trips (GDM adds ~2.5s per call).
     let msg = match qr_suffix {
@@ -250,7 +280,7 @@ fn fido_auth_inner(
     let challenge_str = json_to_string(&json!({
         "type": "webauthn.get",
         "challenge": URL_SAFE_NO_PAD.encode(fido_challenge),
-        "origin": "https://login.microsoft.com"
+        "origin": &rp.origin
     }))
     .map_err(|e| {
         error!("{:?}", e);
@@ -258,12 +288,7 @@ fn fido_auth_inner(
     })?;
 
     // Create a channel for status updates
-    let rt = Runtime::new().map_err(|e| {
-        error!("{:?}", e);
-        PamResultCode::PAM_AUTH_ERR
-    })?;
-    let status_tx =
-        rt.block_on(async { fido_status_check(msg_printer, presence_prompt.to_string()).await });
+    let status_tx = fido_status_check(msg_printer, presence_prompt.to_string());
 
     let allow_list: Vec<PublicKeyCredentialDescriptor> = fido_allow_list
         .into_iter()
@@ -283,8 +308,8 @@ fn fido_auth_inner(
     let chall_bytes = Sha256::digest(challenge_str.clone()).into();
     let ctap_args = SignArgs {
         client_data_hash: chall_bytes,
-        origin: "https://login.microsoft.com".to_string(),
-        relying_party_id: "login.microsoft.com".to_string(),
+        origin: rp.origin,
+        relying_party_id: rp.id,
         allow_list,
         user_verification_req: UserVerificationRequirement::Preferred,
         user_presence_req: true,
@@ -356,54 +381,72 @@ enum BluetoothState {
 }
 
 fn check_bluetooth() -> BluetoothState {
-    let conn = match zbus::blocking::Connection::system() {
-        Ok(c) => c,
-        Err(e) => {
-            debug!("D-Bus system connection failed: {:?}", e);
-            return BluetoothState::NoAdapter;
-        }
-    };
+    zbus::block_on(async {
+        let conn = match zbus::Connection::system().await {
+            Ok(c) => c,
+            Err(e) => {
+                debug!("D-Bus system connection failed: {:?}", e);
+                return BluetoothState::NoAdapter;
+            }
+        };
 
-    let proxy = match zbus::blocking::fdo::ObjectManagerProxy::builder(&conn)
-        .destination("org.bluez")
-        .and_then(|b| b.path("/"))
-        .and_then(|b| b.build())
-    {
-        Ok(p) => p,
-        Err(e) => {
-            debug!("BlueZ not available on D-Bus: {:?}", e);
-            return BluetoothState::NoAdapter;
-        }
-    };
+        let proxy = match zbus::fdo::ObjectManagerProxy::builder(&conn)
+            .destination("org.bluez")
+            .path("/")
+            .build()
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                debug!("BlueZ not available on D-Bus: {:?}", e);
+                return BluetoothState::NoAdapter;
+            }
+        };
 
-    let objects = match proxy.get_managed_objects() {
-        Ok(o) => o,
-        Err(e) => {
-            debug!("BlueZ GetManagedObjects failed: {:?}", e);
-            return BluetoothState::NoAdapter;
-        }
-    };
+        // Do not let the call D-Bus-activate bluetooth.service: without an adapter
+        // systemd skips the unit, and dbus-daemon then holds the call until its
+        // service_start_timeout (25 s by default) expires, delaying every FIDO login.
+        let objects = match proxy
+            .inner()
+            .call_with_flags::<_, _, zbus::fdo::ManagedObjects>(
+                "GetManagedObjects",
+                zbus::proxy::MethodFlags::NO_AUTO_START,
+                &(),
+            )
+            .await
+        {
+            Ok(Some(o)) => o,
+            Ok(None) => {
+                debug!("BlueZ GetManagedObjects returned no reply");
+                return BluetoothState::NoAdapter;
+            }
+            Err(e) => {
+                debug!("BlueZ GetManagedObjects failed: {:?}", e);
+                return BluetoothState::NoAdapter;
+            }
+        };
 
-    let mut has_adapter = false;
-    for (path, interfaces) in &objects {
-        if let Some(props) = interfaces.get("org.bluez.Adapter1") {
-            has_adapter = true;
-            if let Some(powered) = props.get("Powered") {
-                if bool::try_from(powered) == Ok(true) {
-                    debug!("Bluetooth adapter {} is powered on", path);
-                    return BluetoothState::PoweredOn;
+        let mut has_adapter = false;
+        for (path, interfaces) in &objects {
+            if let Some(props) = interfaces.get("org.bluez.Adapter1") {
+                has_adapter = true;
+                if let Some(powered) = props.get("Powered") {
+                    if bool::try_from(powered) == Ok(true) {
+                        debug!("Bluetooth adapter {} is powered on", path);
+                        return BluetoothState::PoweredOn;
+                    }
                 }
             }
         }
-    }
 
-    if has_adapter {
-        debug!("All Bluetooth adapters are powered off");
-        BluetoothState::PoweredOff
-    } else {
-        debug!("No Bluetooth adapters found");
-        BluetoothState::NoAdapter
-    }
+        if has_adapter {
+            debug!("All Bluetooth adapters are powered off");
+            BluetoothState::PoweredOff
+        } else {
+            debug!("No Bluetooth adapters found");
+            BluetoothState::NoAdapter
+        }
+    })
 }
 
 /// Caller must verify Bluetooth is powered on before calling this.
@@ -411,9 +454,11 @@ async fn qr_bluetooth_fido_auth(
     msg_printer: Arc<dyn MessagePrinter>,
     fido_challenge: String,
     _fido_allow_list: Vec<String>,
+    authority_host: &str,
     qr_prompt: &str,
     device: Option<CableQrCodeDevice>,
 ) -> Result<String, PamResultCode> {
+    let rp = fido_relying_party(authority_host);
     let mut device = match device {
         Some(d) => d,
         None => {
@@ -444,9 +489,9 @@ async fn qr_bluetooth_fido_auth(
     // Empty allowList forces the phone to use a discoverable credential,
     // which includes userHandle (required by Entra to identify the user).
     let request = GetAssertionRequest {
-        relying_party_id: "login.microsoft.com".to_string(),
+        relying_party_id: rp.id,
         challenge: fido_challenge.as_bytes().to_vec(),
-        origin: "https://login.microsoft.com".to_string(),
+        origin: rp.origin,
         top_origin: None,
         allow: vec![],
         extensions: None,
@@ -512,6 +557,7 @@ pub fn fido_auth_with_qr_bluetooth(
     msg_printer: &Arc<dyn MessagePrinter>,
     fido_challenge: String,
     fido_allow_list: Vec<String>,
+    authority_host: &str,
     timeout_ms: u64,
     prompt: &str,
     presence_prompt: &str,
@@ -543,6 +589,7 @@ pub fn fido_auth_with_qr_bluetooth(
         let usb_challenge = fido_challenge.clone();
         let usb_allow = fido_allow_list.clone();
         let usb_printer = msg_printer.clone();
+        let usb_authority_host = authority_host.to_string();
         let usb_prompt = prompt.to_string();
         let usb_presence = presence_prompt.to_string();
 
@@ -551,6 +598,7 @@ pub fn fido_auth_with_qr_bluetooth(
                 usb_printer,
                 usb_challenge,
                 usb_allow,
+                &usb_authority_host,
                 timeout_ms,
                 &usb_prompt,
                 &usb_presence,
@@ -563,6 +611,7 @@ pub fn fido_auth_with_qr_bluetooth(
             msg_printer.clone(),
             fido_challenge,
             fido_allow_list,
+            authority_host,
             "",
             Some(cable_device),
         );
@@ -819,12 +868,7 @@ fn handle_pam_auth_response_success() -> PamWhatNext {
 fn handle_pam_auth_response_denied(state: &AuthenticateState, msg: &str) -> PamWhatNext {
     state.msg_printer.print_text(msg);
     thread::sleep(Duration::from_secs(2));
-    let req = ClientRequest::PamAuthenticateInit(
-        state.account_id.to_string(),
-        state.service.to_string(),
-        state.opts.no_hello_pin,
-        state.opts.force_reauth,
-    );
+    let req = state.auth_init_request();
     PamWhatNext::Next(req)
 }
 
@@ -919,7 +963,7 @@ fn handle_pam_auth_response_input(
     PamWhatNext::Next(req)
 }
 
-fn generate_unicode_qr(content: &str) -> Result<String, String> {
+pub(crate) fn generate_unicode_qr(content: &str) -> Result<String, String> {
     match qrcodegen::QrCode::encode_text(content, qrcodegen::QrCodeEcc::Low) {
         Ok(qr) => {
             let mut buf = String::new();
@@ -1124,6 +1168,7 @@ fn fido_auth_qr_bluetooth_only(
     msg_printer: Arc<dyn MessagePrinter>,
     fido_challenge: String,
     fido_allow_list: Vec<String>,
+    authority_host: &str,
     qr_prompt: &str,
 ) -> Result<String, PamResultCode> {
     let rt = Runtime::new().map_err(|e| {
@@ -1134,9 +1179,18 @@ fn fido_auth_qr_bluetooth_only(
         msg_printer,
         fido_challenge,
         fido_allow_list,
+        authority_host,
         qr_prompt,
         None,
     ))
+}
+
+fn current_fido_authority_host(cfg: &HimmelblauConfig, account_id: &str) -> Result<String, String> {
+    // PAM initialization can discover and persist an alias after cfg was loaded.
+    let current = HimmelblauConfig::new(Some(&cfg.get_config_file()))?;
+    current
+        .get_authority_host_for_account(account_id)
+        .ok_or_else(|| "Cannot resolve authority host for FIDO account".to_string())
 }
 
 fn handle_pam_auth_response_fido(
@@ -1146,6 +1200,13 @@ fn handle_pam_auth_response_fido(
     has_physical_security_key: bool,
     has_cross_device: bool,
 ) -> PamWhatNext {
+    let authority_host = match current_fido_authority_host(&state.cfg, &state.account_id) {
+        Ok(host) => host,
+        Err(err) => {
+            error!("Failed to reload FIDO authority configuration: {}", err);
+            return PamWhatNext::Finish(PamResultCode::PAM_AUTH_ERR);
+        }
+    };
     let timeout_ms = state.cfg.get_fido_timeout().saturating_mul(1000);
     let fido_prompt = state.cfg.get_fido_prompt();
     let fido_presence_prompt = state.cfg.get_fido_presence_prompt();
@@ -1186,6 +1247,7 @@ fn handle_pam_auth_response_fido(
             &state.msg_printer,
             fido_challenge,
             fido_allow_list,
+            &authority_host,
             timeout_ms,
             &fido_prompt,
             &fido_presence_prompt,
@@ -1206,6 +1268,7 @@ fn handle_pam_auth_response_fido(
             state.msg_printer.clone(),
             fido_challenge,
             fido_allow_list,
+            &authority_host,
             &qr_prompt,
         ) {
             Ok(assertion) => assertion,
@@ -1223,6 +1286,7 @@ fn handle_pam_auth_response_fido(
             state.msg_printer.clone(),
             fido_challenge,
             fido_allow_list,
+            &authority_host,
             timeout_ms,
             &fido_prompt,
             &fido_presence_prompt,
@@ -1348,6 +1412,37 @@ fn authenticate_request_response(
         }
     };
 
+    let enrollment = match &response {
+        PamAuthResponse::Input { enrollment, .. }
+        | PamAuthResponse::MFAPoll { enrollment, .. }
+        | PamAuthResponse::WebAuthn { enrollment, .. } => enrollment.as_ref(),
+        _ => None,
+    };
+    if !matches!(response, PamAuthResponse::MFAPollWait) {
+        let qr_emitted = if let Some(enrollment) = enrollment {
+            match crate::enrollment::present(state.msg_printer.as_ref(), &state.service, enrollment)
+            {
+                Ok(active) => active,
+                Err(message) => {
+                    state.clear_enrollment_qr();
+                    pam_fail!(state.msg_printer, message, PamResultCode::PAM_AUTH_ERR);
+                }
+            }
+        } else {
+            false
+        };
+        if qr_emitted {
+            state.enrollment_qr_active = true;
+        } else {
+            state.clear_enrollment_qr();
+        }
+    }
+    if !matches!(
+        response,
+        PamAuthResponse::MFAPoll { .. } | PamAuthResponse::MFAPollWait
+    ) {
+        state.poll_attempt = -1;
+    }
     match response {
         PamAuthResponse::Unknown => handle_pam_auth_response_unknown(state),
         PamAuthResponse::Success => handle_pam_auth_response_success(),
@@ -1357,11 +1452,14 @@ fn authenticate_request_response(
             prompt,
             long_prompt,
         } => handle_pam_auth_response_password(state, prompt.as_deref(), long_prompt.as_deref()),
-        PamAuthResponse::Input { msg, echo_on } => {
-            handle_pam_auth_response_input(state, &msg, echo_on)
-        }
+        PamAuthResponse::Input {
+            enrollment: _,
+            msg,
+            echo_on,
+        } => handle_pam_auth_response_input(state, &msg, echo_on),
         PamAuthResponse::HelloTOTP { msg } => handle_pam_auth_response_hellototp(state, &msg),
         PamAuthResponse::MFAPoll {
+            enrollment: _,
             msg,
             polling_interval,
             show_push_hint,
@@ -1369,6 +1467,30 @@ fn authenticate_request_response(
         PamAuthResponse::MFAPollWait => handle_pam_auth_response_mfapollwait(state),
         PamAuthResponse::SetupPin { msg } => handle_pam_auth_response_setup_pin(state, &msg),
         PamAuthResponse::Pin => handle_pam_auth_response_pin(state),
+        PamAuthResponse::WebAuthn {
+            enrollment: _,
+            operation,
+            origin,
+            options,
+        } => {
+            let result = crate::webauthn::perform(
+                state.msg_printer.clone(),
+                operation,
+                &origin,
+                &options,
+                state.cfg.get_fido_timeout().saturating_mul(1000),
+            );
+            let request = match result {
+                Ok(response) => PamAuthRequest::WebAuthn { response },
+                Err(()) => {
+                    state.msg_printer.print_error(&tr(
+                        "Security key operation unavailable. Choose another method or try again.",
+                    ));
+                    PamAuthRequest::WebAuthnUnavailable
+                }
+            };
+            PamWhatNext::Next(ClientRequest::PamAuthenticateStep(request))
+        }
         PamAuthResponse::Fido {
             fido_challenge,
             fido_allow_list,
@@ -1392,11 +1514,44 @@ struct AuthenticateState {
     authtok: Option<String>,
     cfg: HimmelblauConfig,
     account_id: String,
+    supplied_name: Option<String>,
     service: String,
     opts: Options,
     msg_printer: Arc<dyn MessagePrinter>,
     poll_attempt: i32,
     polling_interval: u32,
+    enrollment_qr_active: bool,
+}
+
+impl AuthenticateState {
+    fn auth_init_request(&self) -> ClientRequest {
+        match self.supplied_name.as_deref() {
+            Some(name) if self.cfg.learned_name_mapping_enabled() => {
+                ClientRequest::PamAuthenticateInitWithName(
+                    self.account_id.clone(),
+                    self.service.clone(),
+                    self.opts.no_hello_pin,
+                    self.opts.force_reauth,
+                    name.to_owned(),
+                )
+            }
+            _ => ClientRequest::PamAuthenticateInit(
+                self.account_id.clone(),
+                self.service.clone(),
+                self.opts.no_hello_pin,
+                self.opts.force_reauth,
+            ),
+        }
+    }
+
+    fn clear_enrollment_qr(&mut self) {
+        // The empty marker is a greeter command, not a user-facing message.
+        // Ordinary logins (including local-user fallthrough) never need it.
+        if self.enrollment_qr_active {
+            self.msg_printer.print_sensitive("[OIDC_ENROLL_QR]");
+            self.enrollment_qr_active = false;
+        }
+    }
 }
 
 fn daemon_connect_error_is_retryable(err: &io::Error) -> bool {
@@ -1479,6 +1634,7 @@ pub fn wait_for_daemon_client(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn authenticate_with_client(
     daemon_client: DaemonClientBlocking,
     authtok: Option<String>,
@@ -1487,6 +1643,7 @@ pub fn authenticate_with_client(
     service: &str,
     opts: Options,
     msg_printer: Arc<dyn MessagePrinter>,
+    supplied_name: Option<&str>,
 ) -> PamResultCode {
     i18n::init();
     let mut state = AuthenticateState {
@@ -1494,26 +1651,26 @@ pub fn authenticate_with_client(
         authtok,
         cfg,
         account_id: account_id.to_owned(),
+        supplied_name: supplied_name.map(str::to_owned),
         service: service.to_owned(),
         opts,
         msg_printer,
         poll_attempt: -1,
         polling_interval: 2,
+        enrollment_qr_active: false,
     };
 
-    // This is the initial request to the daemon
-    let mut req = ClientRequest::PamAuthenticateInit(
-        state.account_id.to_owned(),
-        state.service.to_owned(),
-        state.opts.no_hello_pin,
-        state.opts.force_reauth,
-    );
+    // Carry the original PAM name without trusting it as the authenticated identity.
+    let mut req = state.auth_init_request();
 
     loop {
         let res = authenticate_request_response(&mut state, &req);
         match res {
             PamWhatNext::Next(next_request) => req = next_request,
-            PamWhatNext::Finish(pam_result_code) => return pam_result_code,
+            PamWhatNext::Finish(pam_result_code) => {
+                state.clear_enrollment_qr();
+                return pam_result_code;
+            }
         }
     }
 }
@@ -1540,6 +1697,7 @@ pub fn authenticate(
         service,
         opts,
         msg_printer,
+        None,
     )
 }
 
@@ -1571,6 +1729,43 @@ mod tests {
     use std::io::Error as IoError;
     use std::sync::Mutex;
 
+    #[test]
+    fn fido_relying_party_preserves_commercial_and_uses_other_authorities() {
+        assert_eq!(
+            fido_relying_party("login.microsoftonline.com"),
+            FidoRelyingParty {
+                id: "login.microsoft.com".to_string(),
+                origin: "https://login.microsoft.com".to_string(),
+            }
+        );
+        assert_eq!(
+            fido_relying_party("login.microsoftonline.us"),
+            FidoRelyingParty {
+                id: "login.microsoftonline.us".to_string(),
+                origin: "https://login.microsoftonline.us".to_string(),
+            }
+        );
+        assert_eq!(
+            fido_relying_party("login.example.net"),
+            FidoRelyingParty {
+                id: "login.example.net".to_string(),
+                origin: "https://login.example.net".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn fido_relying_party_normalizes_authority_host_case() {
+        assert_eq!(
+            fido_relying_party("LOGIN.MicrosoftOnline.US"),
+            fido_relying_party("login.microsoftonline.us")
+        );
+        assert_eq!(
+            fido_relying_party("LOGIN.MicrosoftOnline.COM"),
+            fido_relying_party("login.microsoftonline.com")
+        );
+    }
+
     fn create_temp_config(contents: &str) -> String {
         let file_path = format!(
             "/tmp/himmelblau_auth_test_config_{}.ini",
@@ -1583,6 +1778,37 @@ mod tests {
     fn test_config(contents: &str) -> HimmelblauConfig {
         let temp_file = create_temp_config(contents);
         HimmelblauConfig::new(Some(&temp_file)).unwrap()
+    }
+
+    #[test]
+    fn fido_authority_sees_aliases_persisted_after_initial_config_load() {
+        let initial = "[global]\ndomains = example.com\n[example.com]\nauthority_host = login.microsoftonline.us\n";
+        let path = create_temp_config(initial);
+        let cfg = HimmelblauConfig::new(Some(&path)).unwrap();
+        let account = "alice@alias.example.com";
+        assert_eq!(
+            cfg.get_authority_host_for_account(account),
+            Some("login.microsoftonline.com".to_string())
+        );
+        fs::write(
+            &path,
+            format!("{initial}domain_aliases = alias.example.com\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            current_fido_authority_host(&cfg, account),
+            Ok("login.microsoftonline.us".to_string())
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fido_authority_rejects_config_reload_errors() {
+        let path = create_temp_config("");
+        let cfg = HimmelblauConfig::new(Some(&path)).unwrap();
+        fs::write(&path, "[unterminated section").unwrap();
+        assert!(current_fido_authority_host(&cfg, "alice@example.com").is_err());
+        fs::remove_file(path).unwrap();
     }
 
     fn test_options(mfa_poll_prompt: bool) -> Options {
@@ -1608,7 +1834,8 @@ mod tests {
             self.error.lock().unwrap().push(msg.to_string());
         }
 
-        fn prompt_echo_on(&self, _prompt: &str) -> Option<String> {
+        fn prompt_echo_on(&self, prompt: &str) -> Option<String> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
             None
         }
 
@@ -1912,26 +2139,236 @@ mod tests {
     fn test_password_state(
         printer: Arc<RecordingPrinter>,
     ) -> (AuthenticateState, std::os::unix::net::UnixListener) {
-        fs::create_dir_all("target").expect("Failed to create target directory");
-        let socket_path = format!("target/himmelblau_auth_test_sock_{}", uuid::Uuid::new_v4());
+        let socket_path = std::env::temp_dir().join(format!(
+            "himmelblau_auth_test_sock_{}",
+            uuid::Uuid::new_v4()
+        ));
         let listener = std::os::unix::net::UnixListener::bind(&socket_path)
             .expect("Failed to bind test socket");
-        let daemon_client =
-            DaemonClientBlocking::new(&socket_path).expect("Failed to connect test socket");
+        let daemon_client = DaemonClientBlocking::new(
+            socket_path
+                .to_str()
+                .expect("Temporary test socket path is not valid UTF-8"),
+        )
+        .expect("Failed to connect test socket");
         (
             AuthenticateState {
                 daemon_client,
                 authtok: None,
                 cfg: test_config(""),
                 account_id: "user@example.com".to_string(),
+                supplied_name: None,
                 service: "mariadb".to_string(),
                 opts: Options::default(),
                 msg_printer: printer,
                 poll_attempt: 0,
                 polling_interval: 0,
+                enrollment_qr_active: false,
             },
             listener,
         )
+    }
+
+    #[test]
+    fn denied_retry_preserves_original_pam_name() {
+        let (mut state, _listener) = test_password_state(Arc::new(RecordingPrinter::default()));
+        state.cfg = test_config("[global]\ncn_name_mapping=true\nlearned_name_mapping=true\n");
+        state.supplied_name = Some("User@Example.COM".to_string());
+        let PamWhatNext::Next(request) = handle_pam_auth_response_denied(&state, "Retry") else {
+            panic!("Denied authentication should retry");
+        };
+        assert!(matches!(
+            request,
+            ClientRequest::PamAuthenticateInitWithName(account, service, _, _, supplied)
+                if account == "user@example.com"
+                    && service == "mariadb"
+                    && supplied == "User@Example.COM"
+        ));
+        state.cfg = test_config("[global]\ncn_name_mapping=true\nlearned_name_mapping=false\n");
+        assert!(matches!(
+            state.auth_init_request(),
+            ClientRequest::PamAuthenticateInit(..)
+        ));
+        state.cfg = test_config("[global]\ncn_name_mapping=true\nlearned_name_mapping=true\n");
+        state.supplied_name = None;
+        assert!(matches!(
+            state.auth_init_request(),
+            ClientRequest::PamAuthenticateInit(..)
+        ));
+    }
+
+    #[test]
+    fn local_user_fallthrough_has_no_conversation() {
+        for (ignore_unknown_user, expected) in [
+            (true, PamResultCode::PAM_IGNORE),
+            (false, PamResultCode::PAM_USER_UNKNOWN),
+        ] {
+            let printer = Arc::new(RecordingPrinter::default());
+            let (state, listener) = test_password_state(printer.clone());
+            let (socket, _) = listener.accept().unwrap();
+            serde_json::to_writer(
+                &socket,
+                &ClientResponse::PamAuthenticateStepResponse(PamAuthResponse::Unknown),
+            )
+            .unwrap();
+
+            let result = authenticate_with_client(
+                state.daemon_client,
+                None,
+                state.cfg,
+                "localuser",
+                "gdm-password",
+                Options {
+                    ignore_unknown_user,
+                    ..Default::default()
+                },
+                printer.clone(),
+                None,
+            );
+
+            assert_eq!(result, expected);
+            assert!(printer.text.lock().unwrap().is_empty());
+            assert!(printer.error.lock().unwrap().is_empty());
+            assert!(printer.prompts.lock().unwrap().is_empty());
+            fs::remove_file(listener.local_addr().unwrap().as_pathname().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn enrollment_qr_replacement_and_cleanup_messages() {
+        use crate::unix_proto::EnrollmentPresentation;
+        use base64::Engine;
+        let payload = "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP";
+        let qr = qrcodegen::QrCode::encode_text(payload, qrcodegen::QrCodeEcc::Low).unwrap();
+        let size = (qr.size() + 8) as u32 * 4;
+        let image = image::GrayImage::from_fn(size, size, |x, y| {
+            image::Luma([if qr.get_module(x as i32 / 4 - 4, y as i32 / 4 - 4) {
+                0
+            } else {
+                255
+            }])
+        });
+        let mut png = io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let source = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        );
+        let input = |qr, setup_key| PamAuthResponse::Input {
+            msg: "Enter code".into(),
+            echo_on: false,
+            enrollment: Some(EnrollmentPresentation { qr, setup_key }),
+        };
+        for (response, active_after, clear_count, payload_count, fails) in [
+            (input(Some(source), None), true, 0, 1, false),
+            (input(None, Some("FIXTUREKEY".into())), false, 1, 0, false),
+            (
+                input(Some("invalid".into()), Some("FIXTUREKEY".into())),
+                false,
+                1,
+                0,
+                false,
+            ),
+            (input(Some("invalid".into()), None), false, 1, 0, true),
+            (PamAuthResponse::MFAPollWait, true, 0, 0, false),
+            (PamAuthResponse::Success, false, 1, 0, false),
+        ] {
+            let printer = Arc::new(RecordingPrinter::default());
+            let (mut state, listener) = test_password_state(printer.clone());
+            state.service = "gdm-password".into();
+            state.enrollment_qr_active = true;
+            let (socket, _) = listener.accept().unwrap();
+            serde_json::to_writer(
+                &socket,
+                &ClientResponse::PamAuthenticateStepResponse(response),
+            )
+            .unwrap();
+            let result = authenticate_request_response(
+                &mut state,
+                &ClientRequest::PamAuthenticateStep(PamAuthRequest::MFAPoll { poll_attempt: 0 }),
+            );
+            assert_eq!(
+                matches!(result, PamWhatNext::Finish(PamResultCode::PAM_ABORT)),
+                fails
+            );
+            assert_eq!(state.enrollment_qr_active, active_after);
+            let messages = printer.text.lock().unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m.as_str() == "[OIDC_ENROLL_QR]")
+                    .count(),
+                clear_count
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m.starts_with("[OIDC_ENROLL_QR] "))
+                    .count(),
+                payload_count
+            );
+            fs::remove_file(listener.local_addr().unwrap().as_pathname().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn completed_poll_can_be_followed_by_another_poll_after_input() {
+        use std::io::{Read, Write};
+
+        let printer = Arc::new(RecordingPrinter::default());
+        let (mut state, listener) = test_password_state(printer.clone());
+        state.poll_attempt = 3;
+        let socket_path = listener
+            .local_addr()
+            .unwrap()
+            .as_pathname()
+            .unwrap()
+            .to_owned();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut data = Vec::new();
+            let mut buffer = [0; 1024];
+            loop {
+                let count = socket.read(&mut buffer).unwrap();
+                assert_ne!(count, 0);
+                data.extend_from_slice(&buffer[..count]);
+                if serde_json::from_slice::<ClientRequest>(&data).is_ok() {
+                    break;
+                }
+            }
+            let response = ClientResponse::PamAuthenticateStepResponse(PamAuthResponse::Input {
+                msg: "Enter verification code".into(),
+                echo_on: false,
+                enrollment: None,
+            });
+            socket
+                .write_all(&serde_json::to_vec(&response).unwrap())
+                .unwrap();
+        });
+        let next = authenticate_request_response(
+            &mut state,
+            &ClientRequest::PamAuthenticateStep(PamAuthRequest::MFAPoll { poll_attempt: 3 }),
+        );
+        assert!(matches!(
+            next,
+            PamWhatNext::Next(ClientRequest::PamAuthenticateStep(
+                PamAuthRequest::Input { .. }
+            ))
+        ));
+        let next = handle_pam_auth_response_mfapoll(&mut state, "Approve enrollment", 0, false);
+        assert!(matches!(
+            next,
+            PamWhatNext::Next(ClientRequest::PamAuthenticateStep(
+                PamAuthRequest::MFAPoll { poll_attempt: 0 }
+            ))
+        ));
+        assert!(printer.error.lock().unwrap().is_empty());
+        server.join().unwrap();
+        fs::remove_file(socket_path).unwrap();
     }
 
     #[test]
@@ -2000,5 +2437,105 @@ mod tests {
             !prompts[0].contains("MFA required"),
             "info must not be folded into the prompt by default"
         );
+    }
+}
+
+#[cfg(test)]
+mod fido_status_tests {
+    use super::*;
+    use std::error::Error;
+    use std::sync::mpsc::Receiver;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Text(String),
+        Prompt(String),
+        Error(String),
+        Dropped,
+    }
+
+    struct StatusPrinter(Sender<Event>);
+
+    impl MessagePrinter for StatusPrinter {
+        fn print_text(&self, msg: &str) {
+            let _ = self.0.send(Event::Text(msg.into()));
+        }
+
+        fn print_error(&self, msg: &str) {
+            let _ = self.0.send(Event::Error(msg.into()));
+        }
+
+        fn prompt_echo_on(&self, _prompt: &str) -> Option<String> {
+            None
+        }
+
+        fn prompt_echo_off(&self, prompt: &str) -> Option<String> {
+            let _ = self.0.send(Event::Prompt(prompt.into()));
+            Some("123456".into())
+        }
+    }
+
+    impl Drop for StatusPrinter {
+        fn drop(&mut self) {
+            let _ = self.0.send(Event::Dropped);
+        }
+    }
+
+    fn start_status_worker() -> (Sender<StatusUpdate>, Receiver<Event>) {
+        let (events, receiver) = channel();
+        let status =
+            fido_status_check(Arc::new(StatusPrinter(events)), "Touch the test key".into());
+        (status, receiver)
+    }
+
+    fn check_presence_delivery() -> TestResult {
+        let (status, events) = start_status_worker();
+        status.send(StatusUpdate::PresenceRequired)?;
+        assert_eq!(
+            events.recv_timeout(WAIT)?,
+            Event::Text("[FIDO_TOUCH] Touch the test key".into())
+        );
+        drop(status);
+        assert_eq!(events.recv_timeout(WAIT)?, Event::Dropped);
+        Ok(())
+    }
+
+    #[test]
+    fn presence_updates_work_without_a_tokio_runtime() -> TestResult {
+        check_presence_delivery()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presence_updates_work_inside_an_existing_runtime() -> TestResult {
+        // Call directly on the runtime thread to catch a nested block_on bridge.
+        check_presence_delivery()
+    }
+
+    #[test]
+    fn pin_requests_deliver_the_prompted_pin() -> TestResult {
+        let (status, events) = start_status_worker();
+        let (pin_sender, pin_receiver) = channel();
+        status.send(StatusUpdate::PinUvError(StatusPinUv::PinRequired(
+            pin_sender,
+        )))?;
+        assert_eq!(
+            events.recv_timeout(WAIT)?,
+            Event::Prompt(tr("Fido PIN:") + " ")
+        );
+        assert_eq!(pin_receiver.recv_timeout(WAIT)?.as_bytes(), b"123456");
+        drop(status);
+        assert_eq!(events.recv_timeout(WAIT)?, Event::Dropped);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_status_senders_releases_the_worker_printer() -> TestResult {
+        let (status, events) = start_status_worker();
+        drop(status);
+        assert_eq!(events.recv_timeout(WAIT)?, Event::Dropped);
+        Ok(())
     }
 }

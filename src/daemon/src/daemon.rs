@@ -19,16 +19,17 @@
 #![deny(clippy::needless_pass_by_value)]
 #![deny(clippy::trivially_copy_pass_by_ref)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fs::metadata;
 use std::io;
 use std::io::Error as IoError;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
@@ -41,9 +42,13 @@ use himmelblau_unix_common::constants::{
     DEFAULT_APP_ID, DEFAULT_CONFIG_PATH, INTUNE_POLICY_TASK_TIMEOUT_SECS,
 };
 use himmelblau_unix_common::db::{Cache, CacheTxn, Db};
-use himmelblau_unix_common::idprovider::himmelblau::HimmelblauMultiProvider;
 use himmelblau_unix_common::idprovider::interface::{Id, IdProvider};
-use himmelblau_unix_common::resolver::{AuthSession, Resolver};
+use himmelblau_unix_common::idprovider::IdProviderProxy;
+use himmelblau_unix_common::mapping::{
+    enqueue_learned_mapping, learned_mapping_channel, register_learned_mapping_sender,
+    LearnedMappingOp,
+};
+use himmelblau_unix_common::resolver::{AuthSession, OnExpiry, Resolver};
 use himmelblau_unix_common::unix_config::UidAttr;
 use himmelblau_unix_common::unix_passwd::{parse_etc_group, parse_etc_passwd};
 use himmelblau_unix_common::unix_proto::{
@@ -55,7 +60,7 @@ use idmap::{gen_subid_start, SUBID_COUNT};
 use uuid::Uuid;
 
 use kanidm_utils_users::{get_current_gid, get_current_uid, get_effective_gid, get_effective_uid};
-use libc::umask;
+use libc::{close, umask};
 use sd_notify::NotifyState;
 use sketching::tracing_forest::traits::*;
 use sketching::tracing_forest::util::*;
@@ -71,11 +76,12 @@ use tokio::time;
 use tokio_util::codec::{Decoder, Encoder, Framed};
 use tracing::span;
 
-use kanidm_hsm_crypto::{provider::BoxedDynTpm, provider::SoftTpm, provider::Tpm};
+use kanidm_hsm_crypto::provider::Tpm;
 
 use notify_debouncer_full::{new_debouncer, notify::RecursiveMode};
 
 mod broker;
+mod logging;
 use broker::Broker;
 use identity_dbus_broker::himmelblau_broker_serve_with_listener;
 
@@ -87,6 +93,10 @@ mod prt_memfd;
 enum TaskOutcome {
     Status(i32),
     NonCompliant(Vec<NoncompliantRule>),
+}
+
+fn profile_photo_task_succeeded(outcome: &TaskOutcome) -> bool {
+    matches!(outcome, TaskOutcome::Status(0))
 }
 
 type AsyncTaskRequest = (TaskRequest, oneshot::Sender<TaskOutcome>);
@@ -172,6 +182,47 @@ impl Encoder<TaskRequest> for TaskCodec {
     }
 }
 
+/// ListenStream paths in platform/systemd. The config defaults use /var/run,
+/// which is the same directory as /run.
+const ACTIVATED_MAIN_SOCKET: &str = "/run/himmelblaud/socket";
+const ACTIVATED_TASK_SOCKET: &str = "/run/himmelblaud/task_sock";
+const ACTIVATED_BROKER_SOCKET: &str = "/run/himmelblaud/broker_sock";
+
+fn normalize_socket_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("/var/run/") {
+        format!("/run/{rest}")
+    } else if trimmed == "/var/run" {
+        "/run".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn socket_paths_equivalent(configured: &str, activated: &str) -> bool {
+    normalize_socket_path(configured) == normalize_socket_path(activated)
+}
+
+/// Drop a socket-activated fd when himmelblau.conf names a different path.
+/// PAM, NSS, and the CLI connect to the configured path, not the unit path.
+fn release_activated_socket_unless_configured(
+    activated: &mut Option<RawFd>,
+    configured: &str,
+    unit_path: &str,
+) {
+    if socket_paths_equivalent(configured, unit_path) {
+        return;
+    }
+    if let Some(fd) = activated.take() {
+        debug!(
+            configured,
+            unit_path, "socket path is not the systemd unit path; binding the configured path"
+        );
+        // SAFETY: this fd was passed in by systemd and is owned by this process.
+        let _ = unsafe { close(fd) };
+    }
+}
+
 /// Pass this a file path and it'll look for the file and remove it if it's there.
 fn rm_if_exist(p: &str) {
     if Path::new(p).exists() {
@@ -246,6 +297,225 @@ async fn handle_task_client(
     }
 }
 
+/// Root task-daemon connections. The primary worker keeps the existing
+/// serialized queue. Learned-name maintenance uses a second connection so an
+/// in-flight ApplyPolicy cannot block or drop it.
+#[derive(Default)]
+struct TaskConnections {
+    pending: VecDeque<UnixStream>,
+    primary: Option<oneshot::Sender<UnixStream>>,
+    learn: Option<oneshot::Sender<UnixStream>>,
+}
+
+impl TaskConnections {
+    fn push_socket(&mut self, socket: UnixStream) {
+        self.pending.push_back(socket);
+        self.dispatch();
+    }
+
+    fn request(&mut self, learn: bool) -> oneshot::Receiver<UnixStream> {
+        let (tx, rx) = oneshot::channel();
+        if learn {
+            self.learn = Some(tx);
+        } else {
+            self.primary = Some(tx);
+        }
+        self.dispatch();
+        rx
+    }
+
+    fn dispatch(&mut self) {
+        self.deliver_one(false);
+        self.deliver_one(true);
+        while self.pending.len() > 2 {
+            let _ = self.pending.pop_front();
+        }
+    }
+
+    fn deliver_one(&mut self, learn: bool) {
+        let waiting = if learn {
+            self.learn.is_some()
+        } else {
+            self.primary.is_some()
+        };
+        if !waiting {
+            return;
+        }
+        let Some(socket) = self.pending.pop_front() else {
+            return;
+        };
+        let tx = if learn {
+            self.learn.take()
+        } else {
+            self.primary.take()
+        };
+        let Some(tx) = tx else {
+            self.pending.push_front(socket);
+            return;
+        };
+        if let Err(socket) = tx.send(socket) {
+            self.pending.push_front(socket);
+        }
+    }
+}
+
+fn task_peer_is_root(socket: &UnixStream) -> bool {
+    match socket.peer_cred() {
+        Ok(cred) if cred.uid() == 0 => true,
+        Ok(_) => {
+            warn!("Task handler not running as root, ignoring ...");
+            false
+        }
+        Err(_) => {
+            warn!("Unable to determine socked peer cred, ignoring ...");
+            false
+        }
+    }
+}
+
+async fn next_task_socket(
+    pool: &StdMutex<TaskConnections>,
+    learn: bool,
+    shutdown: &mut broadcast::Receiver<bool>,
+) -> Option<UnixStream> {
+    let incoming = {
+        let mut pool = pool.lock().unwrap_or_else(|err| err.into_inner());
+        pool.request(learn)
+    };
+    tokio::select! {
+        _ = shutdown.recv() => None,
+        socket = incoming => socket.ok(),
+    }
+}
+
+async fn run_serialized_task_worker(
+    pool: Arc<StdMutex<TaskConnections>>,
+    task_channel_tx: Arc<Sender<AsyncTaskRequest>>,
+    mut task_channel_rx: Receiver<AsyncTaskRequest>,
+    mut shutdown: broadcast::Receiver<bool>,
+) {
+    loop {
+        let Some(socket) = next_task_socket(&pool, false, &mut shutdown).await else {
+            break;
+        };
+        tokio::select! {
+            _ = shutdown.recv() => break,
+            result = handle_task_client(socket, &task_channel_tx, &mut task_channel_rx) => {
+                if let Err(err) = result {
+                    error!("Task client error occurred; error = {:?}", err);
+                }
+            }
+        }
+    }
+}
+
+fn learned_op_to_task(op: &LearnedMappingOp) -> TaskRequest {
+    match op {
+        LearnedMappingOp::Learn {
+            supplied,
+            authenticated_upn,
+        } => TaskRequest::LearnNameMapping(supplied.clone(), authenticated_upn.clone()),
+        LearnedMappingOp::Forget(upn) => TaskRequest::ForgetLearnedName(upn.clone()),
+        LearnedMappingOp::ForgetAll => TaskRequest::ForgetAllLearnedNames,
+    }
+}
+
+fn log_learned_name_response(op: &LearnedMappingOp, response: &TaskResponse) {
+    match (op, response) {
+        (LearnedMappingOp::Learn { .. }, TaskResponse::Success(0)) => {
+            debug!("Persisted authenticated name mapping");
+        }
+        (LearnedMappingOp::Learn { .. }, TaskResponse::Success(2)) => {
+            debug!("Name mapping skipped or already learned");
+        }
+        (LearnedMappingOp::Forget(_), TaskResponse::Success(0)) => {
+            debug!("Removed learned name mapping");
+        }
+        (LearnedMappingOp::Forget(_), TaskResponse::Success(2)) => {
+            debug!("Learned name mapping was already absent");
+        }
+        (LearnedMappingOp::ForgetAll, TaskResponse::Success(_)) => {
+            debug!("Cleared learned name mappings");
+        }
+        (_, TaskResponse::Error(message)) => {
+            warn!("Learned name task failed: {}", message);
+        }
+        (_, TaskResponse::NonCompliant(_)) => {
+            warn!("Unexpected noncompliant response for a name mapping task");
+        }
+        (_, TaskResponse::Success(status)) => {
+            warn!("Learned name task returned status {}", status);
+        }
+    }
+}
+
+enum LearnedServe {
+    Shutdown,
+    Reconnect(Option<LearnedMappingOp>),
+}
+
+async fn serve_learned_names(
+    socket: UnixStream,
+    ops: &mut Receiver<LearnedMappingOp>,
+    pending: &mut Option<LearnedMappingOp>,
+    shutdown: &mut broadcast::Receiver<bool>,
+) -> LearnedServe {
+    let mut reqs = Framed::new(socket, TaskCodec);
+    loop {
+        let op = if let Some(op) = pending.take() {
+            op
+        } else {
+            tokio::select! {
+                _ = shutdown.recv() => return LearnedServe::Shutdown,
+                op = ops.recv() => match op {
+                    Some(op) => op,
+                    None => return LearnedServe::Shutdown,
+                },
+            }
+        };
+        let task = learned_op_to_task(&op);
+        if reqs.send(task).await.is_err() {
+            return LearnedServe::Reconnect(Some(op));
+        }
+        let response = tokio::select! {
+            _ = shutdown.recv() => return LearnedServe::Shutdown,
+            response = time::timeout(Duration::from_secs(5), reqs.next()) => response,
+        };
+        match response {
+            Ok(Some(Ok(response))) => log_learned_name_response(&op, &response),
+            Ok(Some(Err(err))) => {
+                warn!("Learned name connection failed: {:?}", err);
+                return LearnedServe::Reconnect(Some(op));
+            }
+            Ok(None) => {
+                warn!("Learned name connection closed before the alias was confirmed");
+                return LearnedServe::Reconnect(Some(op));
+            }
+            Err(_) => {
+                warn!("Learned name task timed out; retrying on a new connection");
+                return LearnedServe::Reconnect(Some(op));
+            }
+        }
+    }
+}
+
+async fn run_learned_name_worker(
+    pool: Arc<StdMutex<TaskConnections>>,
+    mut ops: Receiver<LearnedMappingOp>,
+    mut shutdown: broadcast::Receiver<bool>,
+) {
+    let mut pending = None;
+    loop {
+        let Some(socket) = next_task_socket(&pool, true, &mut shutdown).await else {
+            break;
+        };
+        match serve_learned_names(socket, &mut ops, &mut pending, &mut shutdown).await {
+            LearnedServe::Shutdown => break,
+            LearnedServe::Reconnect(op) => pending = op,
+        }
+    }
+}
+
 /// Authorize a Hello PIN change against the credentials of the connecting peer.
 ///
 /// The main daemon socket is world-connectable by design — NSS lookups and PAM
@@ -265,7 +535,7 @@ fn peer_may_change_hello_pin(peer_uid: u32, target_uid: Option<u32>) -> bool {
 }
 
 async fn is_account_sudoer(
-    cachelayer: &Resolver<HimmelblauMultiProvider>,
+    cachelayer: &Resolver<IdProviderProxy>,
     cfg: &HimmelblauConfig,
     account_id: &str,
 ) -> bool {
@@ -285,6 +555,27 @@ async fn is_account_sudoer(
     }
 
     false
+}
+
+fn authenticated_name_mapping_request(
+    supplied: Option<&str>,
+    authenticated_upn: &str,
+    response: &PamAuthResponse,
+    enabled: bool,
+) -> Option<TaskRequest> {
+    let supplied = supplied?;
+    if enabled
+        && matches!(response, PamAuthResponse::Success)
+        && split_username(supplied).is_some()
+        && supplied.eq_ignore_ascii_case(authenticated_upn)
+    {
+        Some(TaskRequest::LearnNameMapping(
+            supplied.to_string(),
+            authenticated_upn.to_string(),
+        ))
+    } else {
+        None
+    }
 }
 
 async fn submit_local_groups_task(
@@ -309,7 +600,7 @@ async fn submit_local_groups_task(
 }
 
 async fn reconcile_local_groups_once(
-    cachelayer: &Resolver<HimmelblauMultiProvider>,
+    cachelayer: &Resolver<IdProviderProxy>,
     task_channel_tx: &Sender<AsyncTaskRequest>,
     cfg: &HimmelblauConfig,
 ) {
@@ -330,9 +621,9 @@ async fn reconcile_local_groups_once(
         })
         .collect();
 
-    let accounts = match cachelayer.get_nssaccounts().await {
+    let accounts = match cachelayer.get_unexpired_nssaccounts().await {
         Ok(accounts) => accounts,
-        Err(()) => {
+        Err(_) => {
             warn!("Unable to fetch cached users for local group reconciliation");
             return;
         }
@@ -351,7 +642,7 @@ async fn reconcile_local_groups_once(
                     );
                     continue;
                 }
-                Err(()) => {
+                Err(_) => {
                     warn!(
                         account_id = account.name.as_str(),
                         "Failed to refresh cached user before local group reconciliation"
@@ -379,7 +670,7 @@ async fn reconcile_local_groups_once(
 }
 
 async fn reconcile_local_groups_periodically(
-    cachelayer: Arc<Resolver<HimmelblauMultiProvider>>,
+    cachelayer: Arc<Resolver<IdProviderProxy>>,
     task_channel_tx: Arc<Sender<AsyncTaskRequest>>,
     cfg: HimmelblauConfig,
     mut shutdown_rx: broadcast::Receiver<bool>,
@@ -409,7 +700,7 @@ async fn reconcile_local_groups_periodically(
 
 async fn handle_client(
     sock: UnixStream,
-    cachelayer: Arc<Resolver<HimmelblauMultiProvider>>,
+    cachelayer: Arc<Resolver<IdProviderProxy>>,
     task_channel_tx: &Sender<AsyncTaskRequest>,
     intune_policy_throttle: IntunePolicyThrottle,
     cfg: HimmelblauConfig,
@@ -424,6 +715,7 @@ async fn handle_client(
 
     let mut reqs = Framed::new(sock, ClientCodec);
     let mut pam_auth_session_state = None;
+    let mut pam_supplied_name: Option<String> = None;
 
     // Setup a broadcast channel so that if we have an unexpected disconnection, we can
     // tell consumers to stop work.
@@ -431,6 +723,19 @@ async fn handle_client(
 
     trace!("Waiting for requests ...");
     while let Some(Ok(req)) = reqs.next().await {
+        let (req, supplied_name) = match req {
+            ClientRequest::PamAuthenticateInitWithName(
+                id,
+                service,
+                no_hello_pin,
+                force_reauth,
+                supplied,
+            ) => (
+                ClientRequest::PamAuthenticateInit(id, service, no_hello_pin, force_reauth),
+                Some(supplied),
+            ),
+            request => (request, None),
+        };
         let resp = match req {
             ClientRequest::NssAccounts => {
                 trace!("nssaccounts req");
@@ -446,7 +751,7 @@ async fn handle_client(
             ClientRequest::NssAccountByUid(gid) => {
                 trace!("nssaccountbyuid req");
                 cachelayer
-                    .get_nssaccount_gid(gid)
+                    .get_nssaccount_gid(gid, OnExpiry::RefreshInBackground)
                     .await
                     .map(ClientResponse::NssAccount)
                     .unwrap_or_else(|_| {
@@ -458,7 +763,7 @@ async fn handle_client(
                 let account_id = account_id.to_lowercase();
                 trace!("nssaccountbyname req");
                 cachelayer
-                    .get_nssaccount_name(account_id.as_str())
+                    .get_nssaccount_name(account_id.as_str(), OnExpiry::RefreshInBackground)
                     .await
                     .map(ClientResponse::NssAccount)
                     .unwrap_or_else(|_| {
@@ -503,7 +808,7 @@ async fn handle_client(
                 let account_id = account_id.to_lowercase();
                 trace!("nssinitgroups req");
                 cachelayer
-                    .get_initgroups(account_id.as_str())
+                    .get_initgroups(account_id.as_str(), OnExpiry::RefreshIfReachable)
                     .await
                     .map(ClientResponse::NssInitgroups)
                     .unwrap_or_else(|_| {
@@ -511,7 +816,12 @@ async fn handle_client(
                         ClientResponse::Error
                     })
             }
+            ClientRequest::PamAuthenticateInitWithName(..) => {
+                error!("Named authentication request was not normalized");
+                ClientResponse::Error
+            }
             ClientRequest::PamAuthenticateInit(account_id, service, no_hello_pin, force_reauth) => {
+                pam_supplied_name = supplied_name;
                 let account_id = account_id.to_lowercase();
                 let span = span!(Level::INFO, "pam authenticate init");
                 trace!("pam authenticate init");
@@ -661,11 +971,22 @@ async fn handle_client(
                                                                 ))
                                                                 .await
                                                         {
+                                                            let authority_host = match HimmelblauConfig::new(Some(&cfg.get_config_file())) {
+                                                                Ok(current) => current.get_authority_host_for_account(&account_id),
+                                                                Err(err) => {
+                                                                    error!("Failed to reload authority configuration: {}", err);
+                                                                    None
+                                                                }
+                                                            };
                                                             let (tx, rx) = oneshot::channel();
                                                             match task_channel_tx
                                                                 .send_timeout(
                                                                     (
-                                                                        TaskRequest::KerberosConfig(top_level_names, tenant_id),
+                                                                        TaskRequest::KerberosConfig(
+                                                                            top_level_names,
+                                                                            tenant_id,
+                                                                            authority_host,
+                                                                        ),
                                                                         tx,
                                                                     ),
                                                                     Duration::from_millis(100),
@@ -755,55 +1076,31 @@ async fn handle_client(
                                                     if cfg.get_fetch_profile_picture()
                                                         && !is_oidc_auth
                                                     {
-                                                        if let Some(token) = cachelayer
-                                                            .get_user_accesstoken(
-                                                                Id::Name(account_id.to_string()),
-                                                                vec![],
-                                                                None,
-                                                                None,
-                                                                None,
-                                                            )
-                                                            .await
-                                                        {
-                                                            if let Some(access_token) = &token.access_token {
-                                                                let (tx, rx) = oneshot::channel();
+                                                        spawn_profile_photo_fetch(
+                                                            cachelayer.clone(),
+                                                            task_channel_tx.clone(),
+                                                            account_id.clone(),
+                                                        );
+                                                    }
 
-                                                                match task_channel_tx
-                                                                    .send_timeout(
-                                                                        (
-                                                                            TaskRequest::LoadProfilePhoto(
-                                                                                account_id.to_string(),
-                                                                                access_token.to_string(),
-                                                                            ),
-                                                                            tx,
-                                                                        ),
-                                                                        Duration::from_millis(100),
-                                                                    )
-                                                                    .await
-                                                                {
-                                                                    Ok(()) => {
-                                                                        // Now wait for the other end OR timeout.
-                                                                        match time::timeout_at(
-                                                                            time::Instant::now()
-                                                                                + Duration::from_secs(60),
-                                                                            rx,
-                                                                        )
-                                                                        .await
-                                                                        {
-                                                                            Ok(_) => {
-                                                                                info!("Fetching user profile picture succeeded");
-                                                                            }
-                                                                            _ => {
-                                                                                error!("Fetching user profile picture failed");
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    Err(_) => {
-                                                                        error!("Fetching user profile picture failed");
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
+                                                    if let Some(TaskRequest::LearnNameMapping(
+                                                        supplied,
+                                                        authenticated_upn,
+                                                    )) = authenticated_name_mapping_request(
+                                                        pam_supplied_name.take().as_deref(),
+                                                        &account_id,
+                                                        &resp,
+                                                        cfg.learned_name_mapping_enabled(),
+                                                    )
+                                                    {
+                                                        // Do not wait on the tasks daemon. ApplyPolicy
+                                                        // can occupy that queue for minutes, and a full
+                                                        // queue used to drop the alias. The learn worker
+                                                        // persists this on its own connection.
+                                                        enqueue_learned_mapping(LearnedMappingOp::Learn {
+                                                            supplied,
+                                                            authenticated_upn,
+                                                        });
                                                     }
 
                                                     // Apply Intune policies
@@ -987,7 +1284,7 @@ async fn handle_client(
                         None // not consulted; root is always authorized
                     } else {
                         cachelayer
-                            .get_nssaccount_name(&account_id)
+                            .get_nssaccount_name(&account_id, OnExpiry::Refresh)
                             .await
                             .ok()
                             .flatten()
@@ -1079,7 +1376,10 @@ async fn handle_client(
                     // NOTE: this intentionally uses `get_nssaccount_gid()` even though
                     // `ucred.uid()` is a UID. In the current NSS mapping, the resolver
                     // looks up the account via `gidnumber`, which is used as the NSS uid.
-                    let account_id = match cachelayer.get_nssaccount_gid(ucred.uid()).await {
+                    let account_id = match cachelayer
+                        .get_nssaccount_gid(ucred.uid(), OnExpiry::Refresh)
+                        .await
+                    {
                         Ok(Some(nss_user)) => nss_user.name,
                         _ => {
                             error!(
@@ -1171,7 +1471,7 @@ async fn handle_client(
                         Ok(false) => {
                             debug!("pam_try_unseal: failed for {}", account_id);
                         }
-                        Err(()) => {
+                        Err(_) => {
                             error!("pam_try_unseal: error for {}", account_id);
                         }
                     }
@@ -1276,7 +1576,7 @@ async fn complete_intune_policy_application(
 }
 
 async fn spawn_intune_policy_application_if_due(
-    cachelayer: Arc<Resolver<HimmelblauMultiProvider>>,
+    cachelayer: Arc<Resolver<IdProviderProxy>>,
     cfg: HimmelblauConfig,
     task_channel_tx: Sender<AsyncTaskRequest>,
     intune_policy_throttle: IntunePolicyThrottle,
@@ -1299,8 +1599,61 @@ async fn spawn_intune_policy_application_if_due(
     );
 }
 
+fn spawn_profile_photo_fetch(
+    cachelayer: Arc<Resolver<IdProviderProxy>>,
+    task_channel_tx: Sender<AsyncTaskRequest>,
+    account_id: String,
+) {
+    tokio::spawn(async move {
+        let Some(token) = cachelayer
+            .get_user_accesstoken(Id::Name(account_id.clone()), vec![], None, None, None)
+            .await
+        else {
+            return;
+        };
+        let Some(access_token) = token.access_token.as_ref() else {
+            return;
+        };
+        let (tx, rx) = oneshot::channel();
+        if task_channel_tx
+            .send_timeout(
+                (
+                    TaskRequest::LoadProfilePhoto(account_id, access_token.to_string()),
+                    tx,
+                ),
+                Duration::from_millis(100),
+            )
+            .await
+            .is_err()
+        {
+            error!("Fetching user profile picture failed");
+            return;
+        }
+        match time::timeout_at(time::Instant::now() + Duration::from_secs(60), rx).await {
+            Ok(Ok(outcome)) if profile_photo_task_succeeded(&outcome) => {
+                debug!("Profile photo fetch accepted by the tasks daemon");
+            }
+            Ok(Ok(TaskOutcome::Status(status))) => {
+                error!(
+                    "Fetching user profile picture failed: status code {}",
+                    status
+                );
+            }
+            Ok(Ok(TaskOutcome::NonCompliant(_))) => {
+                error!("Fetching user profile picture: unexpected NonCompliant task outcome");
+            }
+            Ok(Err(e)) => {
+                error!("Fetching user profile picture failed: {:?}", e);
+            }
+            Err(e) => {
+                error!("Fetching user profile picture failed: {:?}", e);
+            }
+        }
+    });
+}
+
 fn spawn_intune_policy_application(
-    cachelayer: Arc<Resolver<HimmelblauMultiProvider>>,
+    cachelayer: Arc<Resolver<IdProviderProxy>>,
     cfg: HimmelblauConfig,
     task_channel_tx: Sender<AsyncTaskRequest>,
     intune_policy_throttle: IntunePolicyThrottle,
@@ -1343,7 +1696,7 @@ fn spawn_intune_policy_application(
 }
 
 async fn apply_intune_policy_for_account(
-    cachelayer: &Resolver<HimmelblauMultiProvider>,
+    cachelayer: &Resolver<IdProviderProxy>,
     cfg: &HimmelblauConfig,
     task_channel_tx: &Sender<AsyncTaskRequest>,
     account_id: &str,
@@ -1439,11 +1792,93 @@ async fn apply_intune_policy_for_account(
     }
 }
 
+// Keep this long-standing test module in place to avoid unrelated churn in
+// stable backports when production helpers are added below it.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const ACCOUNT_ID: &str = "user@example.com";
+
+    #[test]
+    fn learned_name_task_requires_daemon_verified_success_and_exact_upn() {
+        let success = PamAuthResponse::Success;
+        assert!(authenticated_name_mapping_request(
+            Some("alice@example.com"),
+            "alice@example.com",
+            &success,
+            true
+        )
+        .is_some());
+        assert!(authenticated_name_mapping_request(
+            Some("Alice@Example.com"),
+            "alice@example.com",
+            &success,
+            true
+        )
+        .is_some());
+        assert!(authenticated_name_mapping_request(
+            Some("alice"),
+            "alice@example.com",
+            &success,
+            true
+        )
+        .is_none());
+        assert!(authenticated_name_mapping_request(
+            Some("other@example.com"),
+            "alice@example.com",
+            &success,
+            true
+        )
+        .is_none());
+        assert!(
+            authenticated_name_mapping_request(None, "alice@example.com", &success, true).is_none()
+        );
+        assert!(authenticated_name_mapping_request(
+            Some("alice@example.com"),
+            "alice@example.com",
+            &success,
+            false
+        )
+        .is_none());
+        assert!(authenticated_name_mapping_request(
+            Some("alice@example.com"),
+            "alice@example.com",
+            &PamAuthResponse::Denied("denied".to_string()),
+            true
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn default_socket_paths_match_the_systemd_units() {
+        assert!(socket_paths_equivalent(
+            "/var/run/himmelblaud/socket",
+            ACTIVATED_MAIN_SOCKET
+        ));
+        assert!(socket_paths_equivalent(
+            "/run/himmelblaud/task_sock/",
+            ACTIVATED_TASK_SOCKET
+        ));
+        assert!(socket_paths_equivalent(
+            "/var/run/himmelblaud/broker_sock",
+            ACTIVATED_BROKER_SOCKET
+        ));
+        assert!(!socket_paths_equivalent(
+            "/tmp/himmelblaud.sock",
+            ACTIVATED_MAIN_SOCKET
+        ));
+    }
+
+    #[test]
+    fn profile_photo_success_requires_zero_status() {
+        assert!(profile_photo_task_succeeded(&TaskOutcome::Status(0)));
+        assert!(!profile_photo_task_succeeded(&TaskOutcome::Status(1)));
+        assert!(!profile_photo_task_succeeded(&TaskOutcome::NonCompliant(
+            Vec::new()
+        )));
+    }
 
     #[test]
     fn intune_policy_throttle_allows_first_run_and_marks_in_flight() {
@@ -1639,8 +2074,14 @@ mod tests {
     }
 }
 
+fn notify_noop_reload() -> io::Result<()> {
+    let monotonic_usec = NotifyState::monotonic_usec_now()?;
+    sd_notify::notify(&[NotifyState::Reloading, monotonic_usec])?;
+    sd_notify::notify(&[NotifyState::Ready])
+}
+
 async fn process_etc_passwd_group(
-    cachelayer: &Resolver<HimmelblauMultiProvider>,
+    cachelayer: &Resolver<IdProviderProxy>,
 ) -> Result<(), Box<dyn Error>> {
     let mut file = File::open("/etc/passwd").await?;
     let mut contents = vec![];
@@ -1745,6 +2186,7 @@ async fn main() -> ExitCode {
                .with(console_layer);
 
             subscriber
+            .with(sketching::tracing_subscriber::filter::filter_fn(logging::auth_log_enabled))
             .with(EnvFilter::try_from_default_env()
                 .or_else(|_| EnvFilter::try_new("info"))
                 .expect("Failed to init envfilter")
@@ -1831,6 +2273,21 @@ async fn main() -> ExitCode {
             // activation + FD store) in one shot, before anything
             // else consumes the LISTEN_* environment variables.
             let mut systemd_fds = prt_memfd::collect_systemd_fds();
+            release_activated_socket_unless_configured(
+                &mut systemd_fds.main_socket,
+                &socket_path,
+                ACTIVATED_MAIN_SOCKET,
+            );
+            release_activated_socket_unless_configured(
+                &mut systemd_fds.task_socket,
+                &task_socket_path,
+                ACTIVATED_TASK_SOCKET,
+            );
+            release_activated_socket_unless_configured(
+                &mut systemd_fds.broker_socket,
+                &broker_socket_path,
+                ACTIVATED_BROKER_SOCKET,
+            );
 
             // Only clean up sockets that were NOT passed via socket
             // activation, as those are owned by systemd.
@@ -1948,9 +2405,16 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE
                 }
 
-            let (auth_value, mut hsm) = tpm_init!(cfg, return ExitCode::FAILURE);
 
-            // With the assistance of the DB, setup the HSM and its machine key.
+            // With the assistance of the DB, setup the HSM and its machine key,
+            // first checking for an existing key and then generating a new one
+            // if necessary.
+
+            let (auth_value, mut hsm) = tpm_init!(
+                cfg,
+                db.get_loadable_hsm_key(),
+                return ExitCode::FAILURE
+            );
 
             let loadable_machine_key = tpm_loadable_machine_key!(
                 db,
@@ -1974,7 +2438,7 @@ async fn main() -> ExitCode {
 
             // Create the identify provider connection
             let mut keystore = db.write().await;
-            let idprovider = match HimmelblauMultiProvider::new(cfg.get_config_file().as_str(), &mut keystore).await {
+            let idprovider = match IdProviderProxy::new(cfg.get_config_file().as_str(), &mut keystore).await {
                 Ok(idprovider) => idprovider,
                 Err(e) => {
                     error!("{}", e);
@@ -1997,9 +2461,12 @@ async fn main() -> ExitCode {
                 debug!("No broker PRTs in FileDescriptorStore (fresh boot or first start)");
             }
 
-            // Setup the tasks socket first.
-            let (task_channel_tx, mut task_channel_rx) = channel(16);
+            // Setup the tasks socket first. Alias learning uses its own bounded
+            // queue so PAM never waits on the serialized task backlog.
+            let (task_channel_tx, task_channel_rx) = channel(16);
             let task_channel_tx = Arc::new(task_channel_tx);
+            let (learn_tx, learn_rx) = learned_mapping_channel(32);
+            register_learned_mapping_sender(learn_tx);
 
             let task_channel_tx_cln = task_channel_tx.clone();
 
@@ -2018,6 +2485,7 @@ async fn main() -> ExitCode {
                 cfg.get_home_alias(None),
                 UidAttr::Name,
                 UidAttr::Name,
+                cfg.get_initgroups_mode(),
                 user_map.get_id_overrides(),
             )
             .await
@@ -2073,8 +2541,10 @@ async fn main() -> ExitCode {
             // Start to build the worker tasks
             let (broadcast_tx, mut broadcast_rx) = broadcast::channel(4);
             let mut c_broadcast_rx = broadcast_tx.subscribe();
-            let mut d_broadcast_rx = broadcast_tx.subscribe();
+            let primary_task_shutdown = broadcast_tx.subscribe();
+            let learn_task_shutdown = broadcast_tx.subscribe();
             let local_groups_broadcast_rx = broadcast_tx.subscribe();
+            let identity_refresh_broadcast_rx = broadcast_tx.subscribe();
 
             let local_groups_cachelayer = cachelayer.clone();
             let local_groups_task_channel_tx = task_channel_tx.clone();
@@ -2089,52 +2559,55 @@ async fn main() -> ExitCode {
                 .await;
             });
 
-            let task_b = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = c_broadcast_rx.recv() => {
-                            break;
-                        }
-                        accept_res = task_listener.accept() => {
-                            match accept_res {
-                                Ok((socket, _addr)) => {
-                                    // Did it come from root?
-                                    if let Ok(ucred) = socket.peer_cred() {
-                                        if ucred.uid() != 0 {
-                                            // move along.
-                                            warn!("Task handler not running as root, ignoring ...");
+            let identity_refresh_cachelayer = cachelayer.clone();
+            let identity_refresher = tokio::spawn(async move {
+                identity_refresh_cachelayer
+                    .refresh_expired_identities(identity_refresh_broadcast_rx)
+                    .await;
+            });
+
+            let task_connections = Arc::new(StdMutex::new(TaskConnections::default()));
+            let task_b = tokio::spawn({
+                let task_connections = task_connections.clone();
+                async move {
+                    loop {
+                        tokio::select! {
+                            _ = c_broadcast_rx.recv() => {
+                                break;
+                            }
+                            accept_res = task_listener.accept() => {
+                                match accept_res {
+                                    Ok((socket, _addr)) => {
+                                        if !task_peer_is_root(&socket) {
                                             continue;
                                         }
-                                    } else {
-                                        // move along.
-                                        warn!("Unable to determine socked peer cred, ignoring ...");
-                                        continue;
-                                    };
-                                    debug!("A task handler has connected.");
-                                    // It did? Great, now we can wait and spin on that one
-                                    // client.
-
-                                    tokio::select! {
-                                        _ = d_broadcast_rx.recv() => {
-                                            break;
-                                        }
-                                        // We have to check for signals here else this tasks waits forever.
-                                        Err(e) = handle_task_client(socket, &task_channel_tx, &mut task_channel_rx) => {
-                                            error!("Task client error occurred; error = {:?}", e);
-                                        }
+                                        debug!("A task handler has connected.");
+                                        task_connections
+                                            .lock()
+                                            .unwrap_or_else(|err| err.into_inner())
+                                            .push_socket(socket);
                                     }
-                                    // If they DC we go back to accept.
-                                }
-                                Err(err) => {
-                                    error!("Task Accept error -> {:?}", err);
+                                    Err(err) => {
+                                        error!("Task Accept error -> {:?}", err);
+                                    }
                                 }
                             }
                         }
                     }
-                    // done
+                    info!("Stopped task connector");
                 }
-                info!("Stopped task connector");
             });
+            let primary_task_worker = tokio::spawn(run_serialized_task_worker(
+                task_connections.clone(),
+                task_channel_tx.clone(),
+                task_channel_rx,
+                primary_task_shutdown,
+            ));
+            let learned_name_worker = tokio::spawn(run_learned_name_worker(
+                task_connections,
+                learn_rx,
+                learn_task_shutdown,
+            ));
 
             // TODO: Setup a task that handles pre-fetching here.
 
@@ -2206,7 +2679,7 @@ async fn main() -> ExitCode {
             let dbus_cachelayer = cachelayer.clone();
             let e_broadcast_rx = broadcast_tx.subscribe();
             let task_d = match himmelblau_broker_serve_with_listener::<Broker>(
-                Broker { cachelayer: dbus_cachelayer },
+                Broker { cachelayer: dbus_cachelayer, config_path: cfg.get_config_file() },
                 if broker_listener.is_some() { None } else { Some(broker_socket_path.as_str()) },
                 e_broadcast_rx,
                 broker_listener,
@@ -2287,6 +2760,17 @@ async fn main() -> ExitCode {
                 info!("Stopped resolver");
             });
 
+            // systemd checks for the reload signal handler when it receives READY=1.
+            let mut sighup = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::hangup(),
+            ) {
+                Ok(signal) => signal,
+                Err(e) => {
+                    error!("Failed to register SIGHUP handler: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+
             info!("Server started ...");
 
             if systemd_booted {
@@ -2324,12 +2808,12 @@ async fn main() -> ExitCode {
                     } => {
                         // Ignore
                     }
-                    Some(()) = async move {
-                        let sigterm = tokio::signal::unix::SignalKind::hangup();
-                        #[allow(clippy::unwrap_used)]
-                        tokio::signal::unix::signal(sigterm).unwrap().recv().await
-                    } => {
-                        // Ignore
+                    Some(()) = sighup.recv() => {
+                        if systemd_booted {
+                            if let Err(e) = notify_noop_reload() {
+                                error!("Failed to acknowledge systemd reload: {}", e);
+                            }
+                        }
                     }
                     Some(()) = async move {
                         let sigterm = tokio::signal::unix::SignalKind::user_defined1();
@@ -2396,7 +2880,12 @@ async fn main() -> ExitCode {
 
             let _ = task_a.await;
             let _ = task_b.await;
+            primary_task_worker.abort();
+            learned_name_worker.abort();
+            let _ = primary_task_worker.await;
+            let _ = learned_name_worker.await;
             let _ = local_groups_reconciler.await;
+            let _ = identity_refresher.await;
             let _ = task_c.await;
             let _ = task_d.await;
 

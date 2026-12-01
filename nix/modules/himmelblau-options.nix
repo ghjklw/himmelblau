@@ -23,6 +23,10 @@ in
         
         In most cases, this will be the primary domain of your Azure Entra ID tenant. If your organization uses multiple verified domains or aliases, choose the one that your users actually use to sign in.
         
+        Only a single Entra ID domain is supported. If several domains are listed (comma-separated, or through additional domain sections), only the first one is used and the others are ignored. If
+        **oidc_issuer_url**
+        is set, this option is ignored.
+        
         If not specified, the domain is extracted from the UPN of the first user to authenticate and looked up in Entra ID.
       '';
       example = [ "example.com" ];
@@ -38,6 +42,15 @@ in
         This option enables generic OIDC authentication support and allows Himmelblau
         to authenticate against any standards-compliant OIDC provider, rather than
         using the built-in Microsoft Entra ID defaults.
+        
+        Himmelblau prefers native Interaction Code authentication when supported by the
+        configured client. It probes issuers with Okta metadata or hostname hints,
+        issuers advertising the interaction_code grant, and issuers without a usable
+        device authorization flow. Otherwise it uses the existing OIDC device flow.
+        Selection lasts until daemon restart. Temporary outages defer selection.
+        The absence of interaction_code in discovery does not prove it is disabled.
+        Use oidc_force_interaction_code to require native authentication and
+        oidc_redirect_uri to configure its registered redirect URI.
         
         If
         **enable_hello**
@@ -62,7 +75,7 @@ in
         If this option is not set, Himmelblau defaults to its native Microsoft Entra ID
         authentication flow.
         
-        If
+        When the standard OIDC backend is selected, if
         **allow_console_password_only**
         is enabled and the OIDC provider advertises the
         **password**
@@ -74,6 +87,51 @@ in
         grant continue to use the device flow.
       '';
       example = "https://login.microsoftonline.com/0656e57d-a8fc-4aa4-8366-8045787115ca/v2.0";
+    };
+
+    oidc_force_interaction_code = mkOption {
+      type = types.nullOr (types.bool);
+      default = false;
+      description = ''
+        Require native Interaction Code (IDX) authentication for the configured OIDC
+        issuer. When true, Himmelblau never falls back to device authorization or the
+        browser orchestrator. The server must implement the compatible IDX protocol,
+        and the configured public client must permit Interaction Code.
+        
+        When false, Himmelblau probes likely compatible providers (including Okta) and
+        issuers without device authorization, then falls back quietly when native
+        authentication is unavailable. Selection is fixed until daemon restart;
+        selection during a network outage is deferred until connectivity returns.
+      '';
+    };
+
+    oidc_redirect_uri = mkOption {
+      type = types.nullOr (types.str);
+      default = "http://localhost:8765/callback";
+      description = ''
+        Redirect URI supplied to native OIDC Interaction Code requests. Register this
+        exact URI on the public OIDC application identified by app_id, or configure
+        the URI already registered there. A URI without a fragment or embedded
+        credentials is required.
+        
+        Native PAM flows do not open a callback listener. Policies requiring a browser
+        redirect or external callback must offer another supported native method;
+        otherwise authentication reports that the external step is unsupported.
+      '';
+    };
+
+    oidc_device_authorization_endpoint = mkOption {
+      type = types.nullOr (types.str);
+      default = null;
+      description = ''
+        Optional device authorization endpoint for generic OIDC providers that omit
+        **device_authorization_endpoint**
+        from their discovery metadata. The discovered endpoint is preferred when it
+        is present. This option is used only when
+        **oidc_issuer_url**
+        is configured.
+      '';
+      example = "https://idp.example.com/device/code";
     };
 
     oidc_account_id_claims = mkOption {
@@ -353,7 +411,9 @@ in
       type = types.nullOr (types.str);
       default = null;
       description = ''
-        Specifies a preferred MFA (Multi-Factor Authentication) method to use during authentication. When set, Himmelblau will attempt to use this specific MFA method instead of the default method configured in the user's Entra ID profile. If not set or if the specified method is not available for the user, the default MFA method will be used.
+        Specifies a preferred MFA (Multi-Factor Authentication) method to use during authentication. For Microsoft Entra ID, Himmelblau requests the named Entra method. For native Okta authentication, this option also accepts Okta remediation or method identifiers, such as challenge-authenticator, push, or otp. An exact Okta identifier takes precedence over the compatibility mappings below.
+        
+        When an Entra method has an Okta equivalent, Himmelblau maps it automatically: PhoneAppNotification and CompanionAppsNotification select Okta Verify push, while PhoneAppOTP selects an Okta verification code. If the configured value is unavailable or cannot be mapped, Himmelblau logs an error and continues with the identity provider's first policy-compliant method.
         
         Valid values include:
         
@@ -372,6 +432,12 @@ in
         - TwoWayVoiceOffice - Phone call to office
         
         - ConsolidatedTelephony - Call or text message
+        
+        - challenge-authenticator - Okta IDX authenticator challenge remediation
+        
+        - push - Okta Verify push notification
+        
+        - otp - Okta Verify verification code
       '';
       example = "TwoWayVoiceMobile";
     };
@@ -385,6 +451,15 @@ in
       example = false;
     };
 
+    learned_name_mapping = mkOption {
+      type = types.nullOr (types.bool);
+      default = false;
+      description = ''
+        Enables short Unix names that Himmelblau learns only after a successful login with the exact full UPN. When enabled, a short name is unavailable until that first full-UPN login succeeds. It replaces the implicit primary-domain fallback from cn_name_mapping, preventing an unobserved primary-domain user from colliding with a learned alias. The first UPN learned for a local part keeps its short name; later UPNs with the same local part continue to use their full UPN. This option requires cn_name_mapping = true and is ignored when name_mapping_script or a generic OIDC issuer is configured.
+      '';
+      example = true;
+    };
+
     local_groups = mkOption {
       type = types.nullOr (types.listOf types.str);
       default = null;
@@ -392,6 +467,23 @@ in
         A comma-separated list of local groups that every Entra ID user should be a member of. For example, you may wish for all Entra ID users to be a member of the sudo group. WARNING: This setting will not REMOVE group member entries when groups are removed from this list. You must remove them manually.
       '';
       example = [ "sudo" "admin" ];
+    };
+
+    initgroups_mode = mkOption {
+      type = types.nullOr (types.enum [ "named" "full" ]);
+      default = "named";
+      description = ''
+        Controls which supplementary groups Himmelblau returns from NSS initgroups.
+        
+        - named -- return only groups that resolve to an NSS name (default). A GID that
+        **getgrgid**
+        cannot name is omitted, so tools such as
+        **groups**
+        do not fail on an unnamed group id.
+        
+        - full -- return every cached group GID, including ones with no NSS name. Use this when debugging a missing membership.
+      '';
+      example = "named";
     };
 
     local_groups_reconcile_interval = mkOption {
@@ -464,6 +556,11 @@ in
       type = types.nullOr (types.str);
       default = null;
       description = ''
+        When oidc_issuer_url is configured, this is the OIDC public client identifier.
+        Native Interaction Code authentication requires that grant to be enabled for
+        the authorization server and application, and oidc_redirect_uri to be registered
+        on the application. No client secret is used.
+        
         Specifies the Azure Entra ID application (client) ID used by Himmelblau for directory operations such as reading extended attributes (for example,
         the
         **gidNumber**
@@ -609,6 +706,19 @@ in
       example = false;
     };
 
+    intune_auth_resource = mkOption {
+      type = types.nullOr (types.bool);
+      default = false;
+      description = ''
+        A boolean option that makes Entra ID sign-in authenticate against the Microsoft Intune resource instead of the Microsoft Intune Enrollment resource.
+        This applies to the user lookup and to interactive sign-in through the password and MFA flow, which also joins the device to Entra ID when it is not joined yet. A device code sign-in started directly is not affected; when the password and MFA flow falls back to a device code, the resulting token also targets the Microsoft Intune resource.
+        Use this when Conditional Access policies treat the two resources differently, including on hosts that are not enrolled in Intune.
+        This option does not enroll the device in Intune or apply Intune policies; apply_policy controls both.
+        When apply_policy is enabled, the Microsoft Intune resource is always used and this option has no effect.
+      '';
+      example = true;
+    };
+
     authority_host = mkOption {
       type = types.nullOr (types.str);
       default = "login.microsoftonline.com";
@@ -729,6 +839,17 @@ in
       default = "/home/";
       description = ''
         The prefix to use for user home directories.
+        On SELinux systems, a custom prefix must have a persistent file-context
+        equivalence to /home before users' homes are created. This labels the prefix
+        home_root_t and applies the normal home/content contexts to its whole subtree.
+        For example:
+        sudo mkdir -p /home/entra
+        sudo semanage fcontext -a -e /home "$(readlink -f /home/entra)"
+        sudo restorecon -R "$(readlink -f /home/entra)"
+        Resolve the destination when /home is a symlink, such as on Aurora; retain
+        /home as the equivalence source. Use the same setup for prefixes outside /home.
+        Relabel only the configured prefix. Changing just its directory label with
+        chcon does not provide the descendant file-context rules.
       '';
       example = "/home/entra/";
     };
@@ -892,71 +1013,6 @@ in
         - both -- allow both IPv4 and IPv6 (default)
       '';
       example = "ipv4-only";
-    };
-
-    experimental_orchestrator_enabled = mkOption {
-      type = types.nullOr (types.bool);
-      default = false;
-      description = ''
-        Enable the experimental optional himmelblaud-orchestrator backend for browser-driven
-        OIDC authentication flows.
-        
-        When enabled, OIDC interactive authentication can be delegated to the
-        orchestrator over a Unix socket. If the orchestrator is unavailable or returns
-        an error, Himmelblau falls back to the built-in device authorization grant
-        (DAG) flow.
-      '';
-      example = true;
-    };
-
-    orchestrator_socket = mkOption {
-      type = types.nullOr (types.str);
-      default = "/var/run/himmelblaud/orchestrator.sock";
-      description = ''
-        Unix socket path used by himmelblaud to communicate with
-        himmelblaud-orchestrator.
-        
-        This path must match the orchestrator service configuration.
-      '';
-      example = "/run/himmelblaud/orchestrator.sock";
-    };
-
-    orchestrator_provider = mkOption {
-      type = types.nullOr (types.str);
-      default = null;
-      description = ''
-        Optional explicit provider key passed to himmelblaud-orchestrator when starting
-        an OIDC browser flow.
-        
-        If unset, the orchestrator auto-detects the provider from issuer URL, domain,
-        or embedded provider match rules.
-      '';
-      example = "keycloak";
-    };
-
-    orchestrator_timeout_secs = mkOption {
-      type = types.nullOr (types.ints.unsigned);
-      default = 30;
-      description = ''
-        Timeout in seconds for a single request/response exchange with
-        himmelblaud-orchestrator.
-        
-        This timeout applies to connect, send, and receive operations on the
-        orchestrator Unix socket.
-      '';
-      example = 10;
-    };
-
-    orchestrator_poll_secs = mkOption {
-      type = types.nullOr (types.ints.unsigned);
-      default = 2;
-      description = ''
-        Polling interval in seconds used for orchestrator-driven MFA wait prompts.
-        
-        This value controls how frequently PAM should poll the orchestrator for
-        progress while waiting for external approvals (for example push MFA).
-      '';
-      example = 3;
     };
 
     enable_kerberos_cache = mkOption {
